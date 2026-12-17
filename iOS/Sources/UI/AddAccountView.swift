@@ -11,6 +11,7 @@ struct AddAccountView: View {
     @Environment(\.dismiss) private var dismiss
     @FocusState private var isEditingName: Bool
     @State private var accountName = ""
+    @State private var previousAccountName = ""
     @State private var cookiePasteWarning = false
     @State private var ignoringProgrammaticNameEdit = false
     @State private var method: Method?
@@ -26,7 +27,10 @@ struct AddAccountView: View {
                 TextField("账号名称（可选）", text: $accountName)
                     .submitLabel(.done)
                     .focused($isEditingName)
-                    .onChange(of: accountName) { oldValue, next in
+                    .compatOnChange(of: accountName) { next in
+                        let oldValue = previousAccountName
+                        previousAccountName = next
+
                         if ignoringProgrammaticNameEdit {
                             ignoringProgrammaticNameEdit = false
                             return
@@ -36,6 +40,7 @@ struct AddAccountView: View {
                             let reverted = DiagnosticRedaction.looksLikeCookie(oldValue) ? "" : oldValue
                             if reverted != next {
                                 ignoringProgrammaticNameEdit = true
+                                previousAccountName = reverted
                                 accountName = reverted
                             }
                         } else {
@@ -44,6 +49,7 @@ struct AddAccountView: View {
                             let limited = String(cleaned.prefix(80))
                             if limited != next {
                                 ignoringProgrammaticNameEdit = true
+                                previousAccountName = limited
                                 accountName = limited
                             }
                         }
@@ -111,5 +117,18 @@ struct AddAccountView: View {
 
     private func markAccountAdded() {
         didAddAccount = true
+    }
+}
+
+private extension View {
+    @ViewBuilder
+    func compatOnChange<V: Equatable>(of value: V, perform action: @escaping (V) -> Void) -> some View {
+        if #available(iOS 17.0, *) {
+            onChange(of: value) { _, newValue in
+                action(newValue)
+            }
+        } else {
+            onChange(of: value, perform: action)
+        }
     }
 }
