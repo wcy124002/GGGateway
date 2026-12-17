@@ -35,12 +35,17 @@ private struct ApplicationRoot: View {
             .environmentObject(container.logger)
             .environmentObject(container.rawCaptures)
             .environmentObject(container.invocations)
-            .onChange(of: scenePhase, initial: true) { _, newPhase in
-                if newPhase == .active {
-                    container.handleDidBecomeActive()
-                } else if newPhase == .background {
-                    container.handleDidEnterBackground()
-                }
-            }
+            .onAppear {
+             if scenePhase == .active {
+                 container.handleDidBecomeActive()
+             }
+         }
+         .onChange(of: scenePhase) { newPhase in
+             if newPhase == .active {
+                 container.handleDidBecomeActive()
+             } else if newPhase == .background {
+                 container.handleDidEnterBackground()
+             }
+         }
     }
 }
