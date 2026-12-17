@@ -161,7 +161,7 @@ struct AccountsView: View {
         }
         .background(AppTheme.background.ignoresSafeArea())
         .navigationTitle("账号池")
-        .toolbarTitleDisplayMode(sorting ? .inline : .inlineLarge)
+        .modifier(AccountsTitleDisplayModeModifier(sorting: sorting))
         .toolbar {
             ToolbarItemGroup(placement: .topBarTrailing) {
                 if segment == .models && !sorting {
@@ -190,10 +190,10 @@ struct AccountsView: View {
                 }
             }
         }
-        .onChange(of: pool.accounts.count) { _, count in
+        .compatOnChange(of: pool.accounts.count) { count in
             if count < 2 { sorting = false }
         }
-        .onChange(of: segment) { _, next in
+        .compatOnChange(of: segment) { next in
             if next == .models { sorting = false }
         }
         .onDisappear { sorting = false }
@@ -451,13 +451,14 @@ struct AccountsView: View {
                 Image(systemName: "envelope").accessibilityHidden(true)
                 ZStack(alignment: .topLeading) {
                     Text(address.isEmpty ? (account.hasUsableLogin ? "邮箱待同步" : "尚未登录 Google 账号") : email)
+                        .compatMonospaced()
                     if !address.isEmpty {
                         Text(showsEmail ? maskedAddress : address)
+                            .compatMonospaced()
                             .hidden()
                             .accessibilityHidden(true)
                     }
                 }
-                .fontDesign(.monospaced)
                 .fixedSize(horizontal: false, vertical: true)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 if !address.isEmpty { emailVisibilityIcon }
@@ -566,6 +567,40 @@ struct AccountsView: View {
         var transaction = Transaction(animation: nil)
         transaction.disablesAnimations = true
         withTransaction(transaction) { showsEmail.toggle() }
+    }
+}
+
+private struct AccountsTitleDisplayModeModifier: ViewModifier {
+    let sorting: Bool
+
+    func body(content: Content) -> some View {
+        if #available(iOS 17.0, *) {
+            content.toolbarTitleDisplayMode(sorting ? .inline : .inlineLarge)
+        } else {
+            content.navigationBarTitleDisplayMode(sorting ? .inline : .automatic)
+        }
+    }
+}
+
+private extension View {
+    @ViewBuilder
+    func compatOnChange<V: Equatable>(of value: V, perform action: @escaping (V) -> Void) -> some View {
+        if #available(iOS 17.0, *) {
+            onChange(of: value) { _, newValue in
+                action(newValue)
+            }
+        } else {
+            onChange(of: value, perform: action)
+        }
+    }
+
+    @ViewBuilder
+    func compatMonospaced() -> some View {
+        if #available(iOS 16.1, *) {
+            fontDesign(.monospaced)
+        } else {
+            font(.system(.caption, design: .monospaced))
+        }
     }
 }
 
