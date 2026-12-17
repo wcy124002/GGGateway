@@ -2,7 +2,7 @@ name: GGGateway
 options:
   bundleIdPrefix: com.gggateway
   deploymentTarget:
-    iOS: "17.0"
+    iOS: "16.0"
   xcodeVersion: "16.0"
   createIntermediateGroups: true
   defaultConfig: Release
@@ -57,7 +57,7 @@ targets:
   GGGateway:
     type: application
     platform: iOS
-    deploymentTarget: "17.0"
+    deploymentTarget: "16.0"
     dependencies:
       - package: swift-nio
         product: NIOCore
