@@ -605,7 +605,7 @@ final class HTTP2UpstreamTransport: @unchecked Sendable {
             .tcpOptions(tcpOptions)
             .tlsOptions(tlsOptions)
 
-        if let proxyConfig = Self.makeProxyConfiguration(for: proxyChoice) {
+        if #available(iOS 17.0, *),let proxyConfig = Self.makeProxyConfiguration(for: proxyChoice) {
             bootstrap = bootstrap.configureNWParameters { params in
                 let privacyContext = NWParameters.PrivacyContext(description: "GGGatewayUpstreamProxy")
                 privacyContext.proxyConfigurations = [proxyConfig]
@@ -769,23 +769,32 @@ final class HTTP2UpstreamTransport: @unchecked Sendable {
            let pHost = raw["HTTPSProxy"] as? String, !pHost.isEmpty,
            let pPortNum = (raw["HTTPSPort"] as? NSNumber)?.intValue,
            let pPort = UInt16(exactly: pPortNum), pPort > 0 {
-            return .httpConnect(host: pHost, port: pPort)
+            if #available(iOS 17.0, *) {
+                return .httpConnect(host: pHost, port: pPort)
+            }
+            return .fallbackToURLSession
         }
         if (raw["HTTPEnable"] as? NSNumber)?.intValue == 1,
            let pHost = raw["HTTPProxy"] as? String, !pHost.isEmpty,
            let pPortNum = (raw["HTTPPort"] as? NSNumber)?.intValue,
            let pPort = UInt16(exactly: pPortNum), pPort > 0 {
-            return .httpConnect(host: pHost, port: pPort)
+            if #available(iOS 17.0, *) {
+                return .httpConnect(host: pHost, port: pPort)
+            }
+            return .fallbackToURLSession
         }
         if (raw["SOCKSEnable"] as? NSNumber)?.intValue == 1,
            let pHost = raw["SOCKSProxy"] as? String, !pHost.isEmpty,
            let pPortNum = (raw["SOCKSPort"] as? NSNumber)?.intValue,
            let pPort = UInt16(exactly: pPortNum), pPort > 0 {
-            return .socks5(host: pHost, port: pPort)
+            if #available(iOS 17.0, *) {
+                return .socks5(host: pHost, port: pPort)
+            }
+            return .fallbackToURLSession
         }
         return .direct
     }
-
+    @available(iOS 17.0, *)
     private static func makeProxyConfiguration(for choice: SystemProxyChoice) -> ProxyConfiguration? {
         switch choice {
         case .direct, .fallbackToURLSession:
