@@ -63,7 +63,7 @@ struct SettingsView: View {
         .scrollContentBackground(.hidden)
         .background(AppTheme.background.ignoresSafeArea())
         .navigationTitle("设置")
-        .toolbarTitleDisplayMode(.inlineLarge)
+        .compatInlineLargeTitle()
         .navigationDestination(for: SettingsRoute.self) { route in
             destinationView(for: route)
         }
@@ -289,6 +289,7 @@ private struct SettingsAccessView: View {
     @EnvironmentObject private var server: LocalHTTPServer
     @EnvironmentObject private var tunnel: CloudflareTunnelClient
     @FocusState private var focusedField: Field?
+    @State private var previousFocusedField: Field?
 
     @State private var portDraft = ""
     @State private var showsAPIKeyEditor = false
@@ -310,20 +311,26 @@ private struct SettingsAccessView: View {
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             if focusedField != nil {
-                ToolbarItem(placement: .topBarTrailing) {
+                ToolbarItem(placement: .navigationBarTrailing) {
                     Button("完成") { focusedField = nil }
                 }
             }
         }
         .onSubmit { focusedField = nil }
-        .onChange(of: focusedField) { previous, _ in
+        .onChange(of: focusedField) { newValue in
+            let previous = previousFocusedField
+            previousFocusedField = newValue
             if previous == .port { portDraft = String(container.config.port) }
         }
         .onDisappear {
             portDraft = String(container.config.port)
             focusedField = nil
+            previousFocusedField = nil
         }
-        .onChange(of: container.config.port, initial: true) { _, port in
+        .onAppear {
+            portDraft = String(container.config.port)
+        }
+        .onChange(of: container.config.port) { port in
             portDraft = String(port)
         }
         .navigationDestination(isPresented: $showsAPIKeyEditor) {
@@ -482,7 +489,7 @@ private struct SettingsAccessView: View {
     }
 
     private func showToast(_ message: String) {
-        withAnimation(.snappy) { toastMessage = TransientMessage(text: message) }
+        withAnimation(compatSnappyAnimation) { toastMessage = TransientMessage(text: message) }
     }
 }
 
@@ -579,10 +586,12 @@ private struct SettingsTunnelView: View {
                 .foregroundStyle(tunnel.status.phase == .failed && server.isRunning ? AppTheme.danger : AppTheme.textSecondary)
                 .frame(maxWidth: .infinity, alignment: .leading)
             if server.isRunning, tunnel.status.phase == .connected, let host = tunnel.status.hostnames.first {
-                Button("复制公网地址", systemImage: "doc.on.doc") {
-                    UIPasteboard.general.string = "https://\(host)"
-                    showToast("已复制公网地址")
-                }
+                Button {
+    UIPasteboard.general.string = "https://\(host)"
+    showToast("已复制公网地址")
+} label: {
+    Label("复制公网地址", systemImage: "doc.on.doc")
+}
                 .labelStyle(.iconOnly)
                 .buttonStyle(.borderless)
             } else if server.isRunning, (tunnel.status.phase == .failed || tunnel.status.phase == .reconnecting) {
@@ -637,7 +646,7 @@ private struct SettingsTunnelView: View {
     }
 
     private func showToast(_ message: String) {
-        withAnimation(.snappy) { toastMessage = TransientMessage(text: message) }
+        withAnimation(compatSnappyAnimation) { toastMessage = TransientMessage(text: message) }
     }
 
     private func maskedTunnelToken(_ token: String) -> String {
@@ -704,9 +713,11 @@ private struct SettingsBackgroundView: View {
                         .disabled(!container.canShowLocationPrivacyHelp)
                         .listRowBackground(AppTheme.surface)
                 } else if selected == .pictureInPicture, keepAlive.videoLayer != nil {
-                    Button("进入画中画", systemImage: "pip.enter") {
-                        keepAlive.startPictureInPicture()
-                    }
+                    Button {
+    keepAlive.startPictureInPicture()
+} label: {
+    Label("进入画中画", systemImage: "pip.enter")
+}
                     .disabled(!keepAlive.canStartPictureInPicture || keepAlive.isStarting || keepAlive.isRunning)
                     .listRowBackground(AppTheme.surface)
                 }
@@ -798,6 +809,7 @@ private struct SettingsSigningRetryView: View {
 
     @EnvironmentObject private var container: AppContainer
     @FocusState private var focusedField: Field?
+    @State private var previousFocusedField: Field?
 
     @State private var retryCountDraft = ""
     @State private var retryIntervalDraft = ""
@@ -816,18 +828,21 @@ private struct SettingsSigningRetryView: View {
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             if focusedField != nil {
-                ToolbarItem(placement: .topBarTrailing) {
+                ToolbarItem(placement: .navigationBarTrailing) {
                     Button("完成") { focusedField = nil }
                 }
             }
         }
         .onSubmit { focusedField = nil }
-        .onChange(of: focusedField) { previous, _ in
+        .onChange(of: focusedField) { newValue in
+            let previous = previousFocusedField
+            previousFocusedField = newValue
             finishEditing(previous)
         }
         .onDisappear {
             finishEditing(focusedField)
             focusedField = nil
+            previousFocusedField = nil
         }
         .gatewayToast($toastMessage)
     }
@@ -922,7 +937,12 @@ private struct SettingsSigningRetryView: View {
                     .accessibilityValue("\(stepperValue.wrappedValue) \(unit)")
             }
         }
-        .onChange(of: value.wrappedValue, initial: true) { _, number in
+        .onAppear {
+            if focusedField != field {
+                draft.wrappedValue = String(value.wrappedValue)
+            }
+        }
+        .onChange(of: value.wrappedValue) { number in
             if focusedField != field {
                 draft.wrappedValue = String(number)
             }
@@ -953,7 +973,7 @@ private struct SettingsSigningRetryView: View {
         if let number = Int(input), range.contains(number) {
             if value.wrappedValue != number { value.wrappedValue = number }
         } else if !input.isEmpty {
-            withAnimation(.snappy) {
+            withAnimation(compatSnappyAnimation) {
                 toastMessage = TransientMessage(text: "\(title)范围为 \(range.lowerBound)–\(range.upperBound) \(unit)")
             }
         }
@@ -1054,7 +1074,7 @@ private struct SettingsLogsView: View {
             Button("清空运行日志", role: .destructive) {
                 Task {
                     let cleared = await container.logger.clearAll()
-                    withAnimation(.snappy) {
+                    withAnimation(compatSnappyAnimation) {
                         toastMessage = TransientMessage(text: cleared ? "已清空运行日志" : "有运行日志未能清空")
                     }
                 }
@@ -1119,7 +1139,7 @@ private struct SettingsCapturesView: View {
             Button("清空请求和响应数据", role: .destructive) {
                 Task {
                     await container.rawCaptures.clearAll()
-                    withAnimation(.snappy) {
+                    withAnimation(compatSnappyAnimation) {
                         toastMessage = TransientMessage(text: "已清空请求和响应数据")
                     }
                 }
@@ -1517,14 +1537,16 @@ private struct APIKeyEditorView: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar(.hidden, for: .tabBar)
             .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
+                ToolbarItem(placement: .navigationBarTrailing) {
                     Button("保存", action: save)
                         .fontWeight(.semibold)
                 }
                 ToolbarItem(placement: .bottomBar) {
-                    Button("生成随机 Key", systemImage: "wand.and.stars") {
-                        draft = LocalAPIKey.generate()
-                    }
+                    Button {
+    draft = LocalAPIKey.generate()
+} label: {
+    Label("生成随机 Key", systemImage: "wand.and.stars")
+}
                 }
             }
             .alert("API Key 只能使用英文字母、数字和英文符号", isPresented: $showsInvalidKey) {
@@ -1600,7 +1622,7 @@ private struct CloudflareTunnelEditorView: View {
         .navigationBarTitleDisplayMode(.inline)
         .toolbar(.hidden, for: .tabBar)
         .toolbar {
-            ToolbarItem(placement: .topBarTrailing) {
+            ToolbarItem(placement: .navigationBarTrailing) {
                 Button("保存") {
                     do {
                         try onSave(draft)
@@ -1620,6 +1642,24 @@ private struct CloudflareTunnelEditorView: View {
             Button("好", role: .cancel) {}
         } message: {
             Text(errorMessage ?? "")
+        }
+    }
+}
+private var compatSnappyAnimation: Animation {
+    if #available(iOS 17.0, *) {
+        return .snappy
+    } else {
+        return .spring(response: 0.3, dampingFraction: 0.85)
+    }
+}
+
+private extension View {
+    @ViewBuilder
+    func compatInlineLargeTitle() -> some View {
+        if #available(iOS 17.0, *) {
+            self.toolbarTitleDisplayMode(.inlineLarge)
+        } else {
+            self.navigationBarTitleDisplayMode(.automatic)
         }
     }
 }
