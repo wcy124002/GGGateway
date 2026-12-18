@@ -101,7 +101,12 @@ final class AccountSignerInstance: NSObject, ObservableObject {
         self.accountID = profile.id
         self.signerMode = signerMode
         self.session = profile.session
-        let dataStore = WKWebsiteDataStore(forIdentifier: profile.id)
+        let dataStore: WKWebsiteDataStore
+        if #available(iOS 17.0, *) {
+            dataStore = WKWebsiteDataStore(forIdentifier: profile.id)
+        } else {
+            dataStore = WKWebsiteDataStore.default()
+        }
         self.dataStore = dataStore
 
         let userContentController = WKUserContentController()
@@ -1256,7 +1261,11 @@ final class WebViewSignerPool: ObservableObject {
     }
 
     func dataStore(for id: UUID) -> WKWebsiteDataStore {
-        WKWebsiteDataStore(forIdentifier: id)
+        if #available(iOS 17.0, *) {
+            return WKWebsiteDataStore(forIdentifier: id)
+        } else {
+            return WKWebsiteDataStore.default()
+        }
     }
 
     func isEditingCredentials(for id: UUID) -> Bool {
@@ -1479,10 +1488,15 @@ final class WebViewSignerPool: ObservableObject {
         rebuildHostWebViews()
 
         await Task.yield()
-        do {
-            try await WKWebsiteDataStore.remove(forIdentifier: id)
-        } catch {
-            logger.warn("Session", "清理已删除账号的网页数据失败：\(error.localizedDescription)")
+        if #available(iOS 17.0, *) {
+            do {
+                try await WKWebsiteDataStore.remove(forIdentifier: id)
+            } catch {
+                logger.warn("Session", "清理已删除账号的网页数据失败：\(error.localizedDescription)")
+            }
+        } else {
+            let store = WKWebsiteDataStore.default()
+            await store.removeData(ofTypes: WKWebsiteDataStore.allWebsiteDataTypes(), modifiedSince: .distantPast)
         }
         logger.info("Pool", "已移除账号")
     }
