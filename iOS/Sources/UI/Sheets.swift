@@ -222,10 +222,38 @@ struct LoginWebViewSheet: View {
                         }
                     )
                 } else if let loginPreparationError {
-                    ContentUnavailableView("暂时无法登录", systemImage: "person.crop.circle.badge.exclamationmark",
-                                           description: Text(loginPreparationError))
+                    if #available(iOS 17.0, *) {
+                        ContentUnavailableView("暂时无法登录", systemImage: "person.crop.circle.badge.exclamationmark",
+                                               description: Text(loginPreparationError))
+                    } else {
+                        VStack(spacing: 12) {
+                            Image(systemName: "person.crop.circle.badge.exclamationmark")
+                                .font(.system(size: 40))
+                                .foregroundStyle(.secondary)
+                            Text("暂时无法登录")
+                                .font(.headline)
+                            Text(loginPreparationError)
+                                .font(.subheadline)
+                                .foregroundStyle(.secondary)
+                                .multilineTextAlignment(.center)
+                        }
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .padding()
+                    }
                 } else if initialLoginURL == nil {
-                    ContentUnavailableView("无法打开 AI Studio 页面", systemImage: "globe")
+                    if #available(iOS 17.0, *) {
+                        ContentUnavailableView("无法打开 AI Studio 页面", systemImage: "globe")
+                    } else {
+                        VStack(spacing: 12) {
+                            Image(systemName: "globe")
+                                .font(.system(size: 40))
+                                .foregroundStyle(.secondary)
+                            Text("无法打开 AI Studio 页面")
+                                .font(.headline)
+                        }
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .padding()
+                    }
                 } else {
                     ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
