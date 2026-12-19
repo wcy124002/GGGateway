@@ -51,7 +51,7 @@ struct InvocationDetailView: View {
                     .padding(16)
                 }
             } else if didLoad {
-                ContentUnavailableView("调用记录已清理", systemImage: "list.bullet.rectangle")
+                CompatContentUnavailableView("调用记录已清理", systemImage: "list.bullet.rectangle")
             } else {
                 ProgressView("正在读取调用记录")
             }
@@ -60,14 +60,17 @@ struct InvocationDetailView: View {
         .navigationTitle("调用详情")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
+            .toolbar {
             ToolbarItem(placement: .primaryAction) {
-                Button("复制请求 ID", systemImage: "doc.on.doc") {
+                Button {
                     UIPasteboard.general.string = id
                     toast = TransientMessage(text: "已复制请求 ID")
+                } label: {
+                    Label("复制请求 ID", systemImage: "doc.on.doc")
                 }
             }
         }
-        .onChange(of: live, initial: true) { _, latest in
+        .onChangeCompat(of: live, initial: true) { latest in
             if let latest { lastLive = latest }
         }
         .task(id: live != nil) {
