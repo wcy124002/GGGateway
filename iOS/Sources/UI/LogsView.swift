@@ -154,7 +154,7 @@ struct LogsView: View {
             }
         }
         .navigationTitle("记录")
-        .toolbarTitleDisplayMode(.inlineLarge)
+        .inlineLargeTitleCompat()
         .task(id: selectedSection == .runtime ? runtimeQuery : nil) {
             guard selectedSection == .runtime else { return }
             let query = runtimeQuery
@@ -164,7 +164,7 @@ struct LogsView: View {
                 await followLiveBoundary(for: query, initialLive: initialLive)
             }
         }
-        .onChange(of: previousLaunches) { _, launches in
+        .onChange(of: previousLaunches) { launches in
             if let selectedLaunchID, !launches.contains(where: { $0.id == selectedLaunchID }) {
                 self.selectedLaunchID = nil
             }
@@ -313,7 +313,7 @@ struct LogsView: View {
                 }
             }
             .pickerStyle(.segmented)
-            .onChange(of: selection, initial: true) { _, section in
+            .onChangeCompat(of: selection, initial: true) { section in
                 guard searchSection != section, !isClosingSearch else { return }
                 if isSearching {
                     isClosingSearch = true
@@ -322,7 +322,7 @@ struct LogsView: View {
                     searchSection = section
                 }
             }
-            .onChange(of: isSearching, initial: true) { _, searching in
+            .onChangeCompat(of: isSearching, initial: true) { searching in
                 guard !searching, isClosingSearch else { return }
                 searchSection = selection
                 isClosingSearch = false
@@ -376,7 +376,7 @@ struct LogsView: View {
         let entries = filteredEntries
         let state = archive?.query == runtimeQuery ? archive : nil
         if entries.isEmpty && state?.requestID == nil && state?.page.hasMore != true {
-            ContentUnavailableView("暂无日志", systemImage: "doc.text.magnifyingglass")
+            CompatContentUnavailableView("暂无日志", systemImage: "doc.text.magnifyingglass")
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .background(AppTheme.background)
         } else {
@@ -995,4 +995,93 @@ private struct ActivityShareSheet: UIViewControllerRepresentable {
     }
 
     func updateUIViewController(_ uiViewController: UIActivityViewController, context: Context) {}
+}
+
+// MARK: - iOS 16 Compatibility Helpers
+
+struct CompatContentUnavailableView<Label: View, Description: View, Actions: View>: View {
+    private let label: Label
+    private let description: Description
+    private let actions: Actions
+
+    init(
+        @ViewBuilder label: () -> Label,
+        @ViewBuilder description: () -> Description = { EmptyView() },
+        @ViewBuilder actions: () -> Actions = { EmptyView() }
+    ) {
+        self.label = label()
+        self.description = description()
+        self.actions = actions()
+    }
+
+    var body: some View {
+        if #available(iOS 17.0, *) {
+            ContentUnavailableView(
+                label: { label },
+                description: { description },
+                actions: { actions }
+            )
+        } else {
+            VStack(spacing: 12) {
+                label
+                    .font(.title2.weight(.semibold))
+                    .foregroundColor(.primary)
+                description
+                    .font(.subheadline)
+                    .foregroundColor(.secondary)
+                    .multilineTextAlignment(.center)
+                actions
+                    .padding(.top, 4)
+            }
+            .padding(24)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+    }
+}
+
+extension CompatContentUnavailableView where Label == SwiftUI.Label<Text, Image>, Description == Text?, Actions == EmptyView {
+    init(_ title: String, systemImage: String, description: Text? = nil) {
+        self.label = SwiftUI.Label(title, systemImage: systemImage)
+        self.description = description
+        self.actions = EmptyView()
+    }
+}
+
+extension View {
+    @ViewBuilder
+    func onChangeCompat<V: Equatable>(
+        of value: V,
+        initial: Bool = false,
+        _ action: @escaping (V) -> Void
+    ) -> some View {
+        if #available(iOS 17.0, *) {
+            self.onChange(of: value, initial: initial) { _, newValue in
+                action(newValue)
+            }
+        } else {
+            self
+                .onAppear {
+                    if initial { action(value) }
+                }
+                .onChange(of: value, perform: action)
+        }
+    }
+
+    @ViewBuilder
+    func scrollContentMarginsCompat(_ edges: Edge.Set, _ length: CGFloat) -> some View {
+        if #available(iOS 17.0, *) {
+            self.contentMargins(edges, length, for: .scrollContent)
+        } else {
+            self
+        }
+    }
+
+    @ViewBuilder
+    func inlineLargeTitleCompat() -> some View {
+        if #available(iOS 17.0, *) {
+            self.toolbarTitleDisplayMode(.inlineLarge)
+        } else {
+            self.navigationBarTitleDisplayMode(.large)
+        }
+    }
 }
