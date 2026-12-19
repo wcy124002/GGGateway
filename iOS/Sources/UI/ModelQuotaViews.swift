@@ -288,9 +288,9 @@ struct QuotaDualRowView: View {
                 Spacer(minLength: 2)
                 (Text(usedText)
                     .fontWeight(.semibold)
-                    .foregroundStyle(tone ?? AppTheme.textPrimary)
+                    .foregroundColor(tone ?? AppTheme.textPrimary)
                  + Text(" / \(capText)")
-                    .foregroundStyle(tone ?? AppTheme.textSecondary))
+                    .foregroundColor(tone ?? AppTheme.textSecondary))
                     .font(.caption.monospacedDigit())
                     .lineLimit(1)
                     .minimumScaleFactor(0.75)
@@ -819,8 +819,8 @@ struct ModelQuotaDetailSheet: View {
                             .foregroundStyle(AppTheme.textMuted)
                         Spacer(minLength: 2)
                         let capReqText = stat.capRequests < 0 ? "-" : stat.capRequests.formatted()
-                        (Text(stat.calls.formatted()).fontWeight(.semibold).foregroundStyle(reqTone ?? AppTheme.textPrimary)
-                         + Text(" / \(capReqText)").foregroundStyle(reqTone ?? AppTheme.textSecondary))
+                        (Text(stat.calls.formatted()).fontWeight(.semibold).foregroundColor(reqTone ?? AppTheme.textPrimary)
+                         + Text(" / \(capReqText)").foregroundColor(reqTone ?? AppTheme.textSecondary))
                             .font(.caption.monospacedDigit())
                     }
                     QuotaHatchProgressBar(
@@ -840,9 +840,9 @@ struct ModelQuotaDetailSheet: View {
                             .font(.caption2.weight(.medium))
                             .foregroundStyle(AppTheme.textMuted)
                         Spacer(minLength: 2)
-                        let capTokText = stat.capTokens < 0 ? "-" : ModelQuotaFormatting.compactTokens(stat.capTokens)
-                        (Text(ModelQuotaFormatting.compactTokens(stat.tokens)).fontWeight(.semibold).foregroundStyle(tokTone ?? AppTheme.textPrimary)
-                         + Text(" / \(capTokText)").foregroundStyle(tokTone ?? AppTheme.textSecondary))
+                       let capTokText = stat.capTokens < 0 ? "-" : ModelQuotaFormatting.compactTokens(stat.capTokens)
+                        (Text(ModelQuotaFormatting.compactTokens(stat.tokens)).fontWeight(.semibold).foregroundColor(tokTone ?? AppTheme.textPrimary)
+                         + Text(" / \(capTokText)").foregroundColor(tokTone ?? AppTheme.textSecondary))
                             .font(.caption.monospacedDigit())
                     }
                     QuotaHatchProgressBar(
@@ -1182,7 +1182,7 @@ struct QuotaEditView: View {
             didInitialize = true
             applyCapToDraft(current, fallbackSeed: baseline)
         }
-        .onChange(of: mode) { _, nextMode in
+        .onChange(of: mode) {  nextMode in
             if nextMode != .fixed {
                 focusedField = nil
             } else if requestsDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -1251,7 +1251,7 @@ struct QuotaImportPreviewSheet: View {
         NavigationStack {
             Group {
                 if preview.changes.isEmpty {
-                    ContentUnavailableView(
+                    CompatContentUnavailableView(
                         "已是最新",
                         systemImage: "checkmark.circle",
                         description: Text("剪贴板中的配额与当前配置一致。")
