@@ -22,7 +22,7 @@ struct ModelCatalogView: View {
             if server.isStarting {
                 ProgressView("正在加载模型").frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if !server.isRunning {
-                ContentUnavailableView {
+                CompatContentUnavailableView {
                     Label("服务未运行", systemImage: "cpu")
                 } description: {
                     Text("启动服务后会加载各账号的模型目录。")
@@ -55,7 +55,7 @@ struct ModelCatalogView: View {
                             .listRowBackground(AppTheme.surface)
                         }
                         if entries.isEmpty {
-                            ContentUnavailableView(
+                            CompatContentUnavailableView(
                                 "没有匹配的模型", systemImage: "magnifyingglass",
                                 description: Text("换一个筛选条件或搜索词。")
                             )
@@ -81,9 +81,11 @@ struct ModelCatalogView: View {
         .toolbar {
             if server.isRunning, !catalog.entries.isEmpty {
                 ToolbarItem(placement: .primaryAction) {
-                    Button("复制全部模型 ID", systemImage: "doc.on.doc") {
+                    Button {
                         UIPasteboard.general.string = catalog.entries.map(\.id).joined(separator: "\n")
                         toast = TransientMessage(text: "已复制 \(catalog.entries.count) 个模型 ID")
+                    } label: {
+                        Label("复制全部模型 ID", systemImage: "doc.on.doc")
                     }
                 }
             }
@@ -180,9 +182,11 @@ struct ModelCatalogView: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            Button("复制模型 ID", systemImage: "doc.on.doc") {
+           Button {
                 UIPasteboard.general.string = entry.id
                 toast = TransientMessage(text: "已复制模型 ID")
+            } label: {
+                Label("复制模型 ID", systemImage: "doc.on.doc")
             }
             .labelStyle(.iconOnly)
             .buttonStyle(.borderless)
@@ -287,9 +291,13 @@ private struct ModelCatalogDetail: View {
                 Text(description).font(.caption).foregroundStyle(AppTheme.textSecondary)
             }
             Spacer(minLength: 4)
-            Button("复制 \(model)", systemImage: "doc.on.doc") { copy(model, message: "已复制模型 ID") }
-                .labelStyle(.iconOnly)
-                .buttonStyle(.borderless)
+            Button {
+                copy(model, message: "已复制模型 ID")
+            } label: {
+                Label("复制 \(model)", systemImage: "doc.on.doc")
+            }
+            .labelStyle(.iconOnly)
+            .buttonStyle(.borderless)
         }
     }
 
