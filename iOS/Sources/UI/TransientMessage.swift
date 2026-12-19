@@ -13,7 +13,7 @@ extension View {
             do { try await Task.sleep(for: delay) }
             catch { return }
             guard !Task.isCancelled, message.wrappedValue?.id == id else { return }
-            withAnimation(.snappy) { message.wrappedValue = nil }
+            withAnimation(.spring(response: 0.3, dampingFraction: 0.85)) { message.wrappedValue = nil }
         }
     }
 }
