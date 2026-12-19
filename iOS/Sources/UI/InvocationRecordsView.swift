@@ -69,7 +69,7 @@ struct InvocationRecordsView: View {
                             .frame(maxWidth: .infinity)
                             .padding(.vertical, 24)
                     } else if records.isEmpty {
-                        ContentUnavailableView(
+                        CompatContentUnavailableView(
                             "暂无调用记录", systemImage: "list.bullet.rectangle",
                             description: Text(filter == InvocationHistoryFilter() ? "客户端发送请求后会在这里显示。" : "没有符合当前筛选的请求。")
                         )
@@ -117,7 +117,7 @@ struct InvocationRecordsView: View {
         .onAppear {
             ensureLoaded(diskQuery)
         }
-        .onChange(of: diskQuery) { _, newQuery in
+        .onChange(of: diskQuery) {  newQuery in
             ensureLoaded(newQuery)
         }
         .task(id: result?.nextExpiration) {
@@ -129,7 +129,7 @@ struct InvocationRecordsView: View {
             } catch { return }
             if !Task.isCancelled { expirationRevision += 1 }
         }
-        .onChange(of: filter) { _, _ in limit = 50 }
+        .onChange(of: filter) {  _ in limit = 50 }
         .sheet(item: $selected) { InvocationDetailSheet(record: $0).appPresentationTheme() }
         .sheet(isPresented: $showsFilterSheet) {
             InvocationFilterSheet(filter: $filter, accountNames: accountNames)
@@ -137,8 +137,12 @@ struct InvocationRecordsView: View {
         }
         .toolbar {
             ToolbarItem(placement: .primaryAction) {
-                Button("清空调用记录", systemImage: "trash", role: .destructive) { showsClear = true }
-                    .disabled(invocations.history.latest.isEmpty && server.liveInvocations.isEmpty)
+                Button(role: .destructive) {
+                    showsClear = true
+                } label: {
+                    Label("清空调用记录", systemImage: "trash")
+                }
+                .disabled(invocations.history.latest.isEmpty && server.liveInvocations.isEmpty)
             }
         }
         .confirmationDialog("清空调用记录？", isPresented: $showsClear, titleVisibility: .visible) {
@@ -406,7 +410,7 @@ private struct InvocationFilterSheet: View {
             .onAppear {
                 ensureModelCountsLoaded(scopeKey)
             }
-            .onChange(of: scopeKey) { _, newKey in
+            .onChange(of: scopeKey) {  newKey in
                 ensureModelCountsLoaded(newKey)
             }
         }
