@@ -203,7 +203,7 @@ struct QuotaDayCaption: View {
             .font(.caption)
             .monospacedDigit()
             .foregroundStyle(AppTheme.textSecondary)
-            .onChange(of: InvocationDay.key(at: now), initial: true) { _, _ in invocations.refresh() }
+            .onChangeCompat(of: InvocationDay.key(at: now), initial: true) { _ in invocations.refresh() }
     }
 
     private var caption: String {
