@@ -69,7 +69,7 @@ struct ModelCatalogView: View {
                     }
                     .listStyle(.insetGrouped)
                     .scrollContentBackground(.hidden)
-                    .contentMargins(.top, 0, for: .scrollContent)
+                    .scrollContentMarginsCompat(.top, 0)
                     .scrollDismissesKeyboard(.immediately)
                 }
             }
