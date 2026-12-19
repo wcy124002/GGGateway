@@ -60,7 +60,6 @@ struct InvocationDetailView: View {
         .navigationTitle("调用详情")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
-            .toolbar {
             ToolbarItem(placement: .primaryAction) {
                 Button {
                     UIPasteboard.general.string = id
