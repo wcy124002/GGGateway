@@ -133,4 +133,133 @@ struct RootView: View {
             }
         }
         .onChange(of: container.config.signerMode) { mode in
-            if mode != .full
+            if mode != .fullPage {
+                debugTarget = nil
+            }
+        }
+        .modifier(AppUpdatePromptModifier())
+    }
+
+    private var accountActions: AccountActions {
+        AccountActions(
+            login: { accountID in
+                loginTarget = AccountSheetTarget(id: accountID)
+            },
+            importCookies: { importTarget = AccountSheetTarget(id: $0) },
+            openWeb: { accountID in
+                guard container.config.signerMode == .fullPage,
+                      container.server.isRunning, inspectedSigner == nil,
+                      container.pool.profile(for: accountID) != nil, !container.pool.isEditingCredentials(for: accountID) else { return }
+                inspectedSigner = container.pool.signer(for: accountID, pin: true)
+                debugTarget = AccountSheetTarget(id: accountID)
+            },
+            rename: { accountID in
+                guard let account = container.pool.profile(for: accountID) else { return }
+                renameDraft = account.label
+                renameTarget = accountID
+            },
+            confirmDelete: { accountID in
+                guard let account = container.pool.profile(for: accountID) else { return }
+                removalTarget = AccountRemovalTarget(id: accountID, label: account.label)
+            }
+        )
+    }
+
+    private func openRecords(_ section: LogsView.LogSection) {
+        if section == .calls { recordFilter = InvocationHistoryFilter() }
+        recordSection = section
+        selectedTab = .records
+    }
+
+    private func openToday(_ accountID: UUID?) {
+        recordFilter = InvocationHistoryFilter(range: .currentCycle, accountID: accountID)
+        recordSection = .calls
+        selectedTab = .records
+    }
+
+    private func openFilteredRecords(_ filter: InvocationHistoryFilter) {
+        recordFilter = filter
+        recordSection = .calls
+        selectedTab = .records
+    }
+
+    private func releaseInspector() {
+        guard let inspectedSigner else { return }
+        container.pool.releaseSigningPage(inspectedSigner)
+        self.inspectedSigner = nil
+    }
+}
+
+private struct BackgroundSignerViews: View {
+    let pool: WebViewSignerPool
+    @State private var hosting: [(id: UUID, hosts: SignerWebViewHosts)] = []
+
+    var body: some View {
+        ZStack(alignment: .topLeading) {
+            // Keep a full-size viewport when there is no inspector hosting the signer.
+            ForEach(hosting, id: \.id) { item in
+                SignerHostWebViewRepresentable(hosts: item.hosts)
+                    .frame(width: 1280, height: 800)
+                    .opacity(0.005)
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
+            }
+        }
+        .onReceive(pool.$activeHostWebViews) { hosting = $0 }
+    }
+}
+
+
+private struct PictureInPictureInlineHost: View {
+    let keepAlive: BackgroundKeepAlive
+    @State private var layer: AVPlayerLayer?
+
+    var body: some View {
+        Group {
+            if let layer {
+                KeepAliveVideoPreview(videoLayer: layer)
+                    .frame(width: 88, height: 50)
+                    // Keep the player layer hosted without exposing its inline video.
+                    .overlay { AppTheme.background }
+                    .padding(.trailing, 16)
+                    .padding(.vertical, 4)
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
+            }
+        }
+        .onReceive(keepAlive.$videoLayer) { layer = $0 }
+    }
+}
+
+private struct AppUpdatePromptModifier: ViewModifier {
+    @EnvironmentObject private var updateChecker: AppUpdateChecker
+    @Environment(\.openURL) private var openURL
+
+    func body(content: Content) -> some View {
+        content.alert(
+            "发现新版本",
+            isPresented: Binding(
+                get: { updateChecker.activePrompt != nil },
+                set: { presented in
+                    if !presented, let version = updateChecker.activePrompt?.version {
+                        updateChecker.ignoreForSession(version: version)
+                    }
+                }
+            ),
+            presenting: updateChecker.activePrompt
+        ) { prompt in
+            Button("前往下载") {
+                updateChecker.ignoreForSession(version: prompt.version)
+                openURL(prompt.url)
+            }
+            Button("跳过此版本") {
+                updateChecker.skip(version: prompt.version)
+            }
+            Button("本次忽略", role: .cancel) {
+                updateChecker.ignoreForSession(version: prompt.version)
+            }
+        } message: { prompt in
+            Text("检测到新版本 v\(prompt.version)（当前版本 v\(prompt.installedVersion)）。")
+        }
+    }
+}
