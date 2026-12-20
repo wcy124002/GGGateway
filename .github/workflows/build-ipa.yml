@@ -1,0 +1,61 @@
+name: Build Unsigned IPA
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    name: Build iOS IPA
+    runs-on: macos-15
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_26.3.app/Contents/Developer
+    defaults:
+      run:
+        working-directory: iOS
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Install XcodeGen
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+          HOMEBREW_NO_INSTALL_CLEANUP: "1"
+        run: |
+          if ! command -v xcodegen >/dev/null 2>&1; then
+            brew install xcodegen
+          fi
+
+      - name: Generate Xcode project
+        run: xcodegen generate --spec project.yml
+
+      - name: Build unsigned Release IPA
+        run: |
+          set -euo pipefail
+          xcodebuild \
+            -project GGGateway.xcodeproj \
+            -scheme GGGateway \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination "generic/platform=iOS" \
+            -derivedDataPath build/DerivedData \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            DEVELOPMENT_TEAM="" \
+            GG_RELEASE_REPOSITORY="$GITHUB_REPOSITORY" \
+            build
+
+          APP_PATH="build/DerivedData/Build/Products/Release-iphoneos/GGGateway.app"
+          APP_VERSION=$(plutil -extract CFBundleShortVersionString raw "$APP_PATH/Info.plist")
+          IPA_NAME="GGGateway-iOS-v${APP_VERSION}.ipa"
+
+          rm -rf build/Payload "build/$IPA_NAME"
+          mkdir -p build/Payload
+          cp -R "$APP_PATH" build/Payload/
+          (cd build && zip -qry "$IPA_NAME" Payload)
+
+      - name: Upload IPA Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: GGGateway-iOS-IPA
+          path: iOS/build/*.ipa
