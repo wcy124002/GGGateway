@@ -158,8 +158,8 @@ struct ModelCatalogView: View {
                     HStack(alignment: .firstTextBaseline) {
                         Text(entry.model.displayName).font(.subheadline.weight(.semibold))
                         Spacer(minLength: 3)
-                        if let tier = entry.requiredTier {
-                            GatewayTag(title: "需 \(tier.displayName)", color: AppTheme.tierColor(for: tier))
+                        if let tier = entry.requiredTier, let label = entry.requiredTierLabel {
+                            GatewayTag(title: label, color: AppTheme.tierColor(for: tier))
                         }
                     }
                     Text(entry.id)
@@ -232,8 +232,8 @@ private struct ModelCatalogDetail: View {
             HStack(alignment: .firstTextBaseline) {
                 Text(entry.model.displayName).font(.title3.bold())
                 Spacer(minLength: 4)
-                if let tier = entry.requiredTier {
-                    GatewayTag(title: "需 \(tier.displayName)", color: AppTheme.tierColor(for: tier))
+                if let tier = entry.requiredTier, let label = entry.requiredTierLabel {
+                    GatewayTag(title: label, color: AppTheme.tierColor(for: tier))
                 }
             }
             copyRow(entry.id, description: "模型 ID")

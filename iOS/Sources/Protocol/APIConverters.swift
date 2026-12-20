@@ -15,7 +15,7 @@ final class ThoughtSignatureCache: @unchecked Sendable {
     private var entries: [String: Entry] = [:]
     private let ttl: TimeInterval = 2 * 3600
 
-    private init() {}
+    init() {}
 
     func set(upstreamModel: String, toolCallID: String, signature: String) {
         let m = upstreamModel.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -44,9 +44,19 @@ final class ThoughtSignatureCache: @unchecked Sendable {
         return entry.signature
     }
 
-    static func requiresFunctionCallSignature(upstreamModel: String) -> Bool {
+    static func requiresFunctionCallSignature(upstreamModel: String, supportedThinkingLevels: [String]? = nil) -> Bool {
         let lower = upstreamModel.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return lower.hasPrefix("gemini-3") || lower.hasPrefix("gemini-4")
+        guard lower.hasPrefix("gemini-") else { return false }
+        if lower.hasPrefix("gemini-3") || lower.hasPrefix("gemini-4") || lower == "gemini-helium" || lower.hasPrefix("gemini-helium-") {
+            return true
+        }
+        if lower.hasPrefix("gemini-1") || lower.hasPrefix("gemini-2") || lower.hasPrefix("gemini-omni") {
+            return false
+        }
+        if let levels = supportedThinkingLevels {
+            return !levels.isEmpty
+        }
+        return true
     }
 }
 
@@ -355,7 +365,12 @@ enum APIConverters {
             root["tools"] = .array(cleanToolsArray(tools))
         }
 
-        root["contents"] = .array(injectThoughtSignatures(into: contents, upstreamModel: spec.upstreamModel, fallbackToolCallIDs: [], cache: cache))
+        root["contents"] = .array(injectThoughtSignatures(
+            into: contents,
+            upstreamModel: spec.upstreamModel,
+            supportedThinkingLevels: spec.supportedThinkingLevels,
+            cache: cache
+        ))
         return .object(root)
     }
 
@@ -381,7 +396,6 @@ enum APIConverters {
         var systemInstructions: [String] = []
         var contents: [JSONValue] = []
         var toolCallNameByID: [String: String] = [:]
-        var fallbackToolCallIDs: [String] = []
         var collectingSystem = true
 
         for msg in messages {
@@ -440,7 +454,6 @@ enum APIConverters {
                     let tcID = (tc["id"]?.stringValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
                     if !tcID.isEmpty {
                         toolCallNameByID[tcID] = fnName
-                        fallbackToolCallIDs.append(tcID)
                     }
                     let parsedArgs: JSONValue
                     if let argObj = tc["function"]?["arguments"]?.objectValue {
@@ -455,7 +468,16 @@ enum APIConverters {
                     if !tcID.isEmpty {
                         fcObj["id"] = .string(tcID)
                     }
-                    parts.append(.object(["functionCall": .object(fcObj)]))
+                    var partObj: [String: JSONValue] = ["functionCall": .object(fcObj)]
+                    let extraGoogle = tc["extra_content"]?["google"] ?? tc["extraContent"]?["google"]
+                    let rawSignature = extraGoogle?["thought_signature"]?.stringValue
+                        ?? extraGoogle?["thoughtSignature"]?.stringValue
+                        ?? tc["thought_signature"]?.stringValue
+                        ?? tc["thoughtSignature"]?.stringValue
+                    if let sig = rawSignature?.trimmingCharacters(in: .whitespacesAndNewlines), !sig.isEmpty {
+                        partObj["thoughtSignature"] = .string(sig)
+                    }
+                    parts.append(.object(partObj))
                 }
             }
 
@@ -503,7 +525,7 @@ enum APIConverters {
             "contents": .array(injectThoughtSignatures(
                 into: contents,
                 upstreamModel: spec.upstreamModel,
-                fallbackToolCallIDs: fallbackToolCallIDs,
+                supportedThinkingLevels: spec.supportedThinkingLevels,
                 cache: cache
             )),
             "generationConfig": .object(genConfig)
@@ -1200,10 +1222,13 @@ enum APIConverters {
     private static func injectThoughtSignatures(
         into contents: [JSONValue],
         upstreamModel: String,
-        fallbackToolCallIDs: [String],
+        supportedThinkingLevels: [String]?,
         cache: ThoughtSignatureCache
     ) -> [JSONValue] {
-        let requiresSig = ThoughtSignatureCache.requiresFunctionCallSignature(upstreamModel: upstreamModel)
+        let requiresSig = ThoughtSignatureCache.requiresFunctionCallSignature(
+            upstreamModel: upstreamModel,
+            supportedThinkingLevels: supportedThinkingLevels
+        )
         var currentTurnStart = -1
         for (idx, c) in contents.enumerated().reversed() {
             if c["role"]?.stringValue?.lowercased() == "user" {
@@ -1214,7 +1239,6 @@ enum APIConverters {
                 }
             }
         }
-        var fallbackIdx = 0
         var updated: [JSONValue] = []
         for (ci, content) in contents.enumerated() {
             guard case .object(var cObj) = content, let parts = cObj["parts"]?.arrayValue else {
@@ -1230,15 +1254,11 @@ enum APIConverters {
                 }
                 let needFallback = requiresSig && ci > currentTurnStart && firstFC
                 firstFC = false
-                if let existing = pObj["thoughtSignature"]?.stringValue, !existing.isEmpty {
+                if let existing = pObj["thoughtSignature"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines), !existing.isEmpty {
                     newParts.append(p)
                     continue
                 }
-                var callID = (fc["id"]?.stringValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-                if callID.isEmpty && fallbackIdx < fallbackToolCallIDs.count {
-                    callID = fallbackToolCallIDs[fallbackIdx]
-                    fallbackIdx += 1
-                }
+                let callID = (fc["id"]?.stringValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
                 if !callID.isEmpty, let cached = cache.get(upstreamModel: upstreamModel, toolCallID: callID) {
                     pObj["thoughtSignature"] = .string(cached)
                 } else if needFallback {
@@ -1266,17 +1286,23 @@ enum APIConverters {
                !name.isEmpty {
                 let id = (fc["id"]?.stringValue?.isEmpty == false) ? fc["id"]!.stringValue! : generateToolCallID()
                 let args = JSONValue.object(fc["args"]?.objectValue ?? [:]).encodedString()
-                toolCalls.append(.object([
+                var toolCallObj: [String: JSONValue] = [
                     "id": .string(id),
                     "type": .string("function"),
                     "function": .object([
                         "name": .string(name),
                         "arguments": .string(args)
                     ])
-                ]))
-                if let sig = part["thoughtSignature"]?.stringValue, !sig.isEmpty {
+                ]
+                if let sig = part["thoughtSignature"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines), !sig.isEmpty {
                     cache.set(upstreamModel: upstreamModel, toolCallID: id, signature: sig)
+                    toolCallObj["extra_content"] = .object([
+                        "google": .object([
+                            "thought_signature": .string(sig)
+                        ])
+                    ])
                 }
+                toolCalls.append(.object(toolCallObj))
                 continue
             }
             if let text = part["text"]?.stringValue, !text.isEmpty {

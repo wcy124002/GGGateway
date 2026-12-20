@@ -61,6 +61,7 @@ import com.gggateway.gateway.WaaInterpreterCache
 import com.gggateway.gateway.ScriptDiagnostics
 import com.gggateway.gateway.UpstreamDiagnostics
 import com.gggateway.gateway.WaaNetworkClient
+import com.gggateway.gateway.WaaPendingTermsAcceptance
 import com.gggateway.gateway.WaaProtocol
 import com.gggateway.gateway.WaaShellBridge
 import kotlinx.coroutines.CancellationException
@@ -341,7 +342,7 @@ class AndroidSignerPool(
                     current.copy(
                         email = info.email.ifBlank { current.email },
                         authUser = info.authUser ?: current.authUser,
-                        tier = if (info.detectedTier != AccountTier.UNKNOWN) info.detectedTier else current.tier,
+                        tier = current.tier.mergingHeaderTier(info.detectedTier),
                     )
                 }
                 checkUsable(account)
@@ -429,7 +430,7 @@ class AndroidSignerPool(
                         it.copy(
                             email = metadata.email.ifBlank { it.email },
                             authUser = metadata.authUser ?: it.authUser,
-                            tier = if (metadata.detectedTier != AccountTier.UNKNOWN) metadata.detectedTier else it.tier,
+                            tier = it.tier.mergingHeaderTier(metadata.detectedTier),
                         )
                     }
                     setStatus(account.id, if (page.mode == SignerMode.WAA_BRIDGE) "WAA 已就绪" else "已连接")
@@ -1300,6 +1301,10 @@ class AndroidSignerPool(
             val needsMetadata = reload || metadata.apiKey.isBlank() ||
                 "x-goog-ext-519733851-bin" !in metadata.headers || "x-aistudio-visit-id" !in metadata.headers
 
+            var pendingTerms: WaaPendingTermsAcceptance? = null
+            var pendingTermsApiKey = metadata.apiKey.ifBlank { fallbackApiKey }
+            var pendingHeadersToCommit: Map<String, String>? = null
+
             if (needsMetadata) {
                 if (reload || waaVisitId.isEmpty()) {
                     waaVisitId = WaaProtocol.makeVisitToken()
@@ -1336,17 +1341,17 @@ class AndroidSignerPool(
                 }
 
                 val effectiveApiKey = metadata.apiKey.ifBlank { fallbackApiKey }
-                var pendingAcceptBody: String? = null
-                val pendingHeaders = metadata.headers.toMutableMap()
-                pendingHeaders["x-aistudio-visit-id"] = waaVisitId
+                pendingTermsApiKey = effectiveApiKey
+                val nextHeaders = metadata.headers.toMutableMap()
+                nextHeaders["x-aistudio-visit-id"] = waaVisitId
 
                 try {
                     val logCtx = waaClient.fetchLoggingContext(currentAuthUser, effectiveApiKey, waaVisitId, userAgent, cookieBridge)
                     checkUsable(account)
                     if (logCtx.extensionHeader.isNotEmpty()) {
-                        pendingHeaders["x-goog-ext-519733851-bin"] = logCtx.extensionHeader
+                        nextHeaders["x-goog-ext-519733851-bin"] = logCtx.extensionHeader
                     }
-                    pendingAcceptBody = logCtx.acceptTermsBody
+                    pendingTerms = logCtx.pendingTerms
                 } catch (error: WaaFailure) {
                     when (error) {
                         is WaaFailure.RegionUnsupported, is WaaFailure.VerificationRequired, is WaaFailure.AuthRequired, is WaaFailure.NotSignedIn ->
@@ -1360,32 +1365,16 @@ class AndroidSignerPool(
                     logs.log("Session", "[${account.label}] GetLoggingContext 异常：${error.message}", LogLevel.WARN)
                 }
 
-                if (pendingAcceptBody != null) {
-                    try {
-                        waaClient.submitAcceptTerms(currentAuthUser, effectiveApiKey, waaVisitId, pendingAcceptBody, userAgent, cookieBridge)
-                        checkUsable(account)
-                        logs.log("Session", "[${account.label}] 已自动确认 AI Studio 使用条款")
-                    } catch (error: WaaFailure) {
-                        when (error) {
-                            is WaaFailure.RegionUnsupported, is WaaFailure.VerificationRequired, is WaaFailure.AuthRequired, is WaaFailure.NotSignedIn ->
-                                throw mapWaaFailure(error)
-                            else -> {
-                                val detail = "自动确认 AI Studio 使用条款失败：${error.message}"
-                                logs.log("Session", "[${account.label}] $detail", LogLevel.WARN)
-                                throw GatewayFailure(502, detail)
-                            }
-                        }
-                    } catch (error: CancellationException) {
-                        throw error
-                    } catch (error: Exception) {
-                        checkUsable(account)
-                        val detail = "自动确认 AI Studio 使用条款失败：${error.message ?: error.javaClass.simpleName}"
-                        logs.log("Session", "[${account.label}] $detail", LogLevel.WARN)
-                        throw GatewayFailure(502, detail)
-                    }
+                if (pendingTerms != null) {
+                    ready = false
+                    signerReady.value = false
+                    metadata = metadata.copy(
+                        headers = metadata.headers - setOf("x-aistudio-visit-id", "x-goog-ext-519733851-bin"),
+                    )
+                    pendingHeadersToCommit = nextHeaders.toMap()
+                } else {
+                    metadata = metadata.copy(headers = nextHeaders.toMap())
                 }
-
-                metadata = metadata.copy(headers = pendingHeaders.toMap())
             }
 
             suspend fun fetchChallengeAndInterpreter(refresh: Pair<String, String>?): Pair<WaaSessionChallenge, String> {
@@ -1461,6 +1450,48 @@ class AndroidSignerPool(
                 flags = flags,
             )
             call(initExpr, "WAA VM 初始化", 20_000)
+            checkUsable(account)
+            requireOpen()
+
+            if (pendingTerms != null) {
+                try {
+                    val termsProof = snapshotWaa(pendingTerms.signingDigest, "")
+                    val acceptBody = pendingTerms.payloadJson(termsProof)
+                    waaClient.submitAcceptTerms(
+                        currentAuthUser,
+                        pendingTermsApiKey,
+                        waaVisitId,
+                        acceptBody,
+                        userAgent,
+                        cookieBridge,
+                        loggingExtensionHeader = pendingHeadersToCommit?.get("x-goog-ext-519733851-bin"),
+                    )
+                    checkUsable(account)
+                    pendingHeadersToCommit?.let { metadata = metadata.copy(headers = it) }
+                    logs.log("Session", "[${account.label}] 已自动确认 AI Studio 使用条款")
+                } catch (error: WaaFailure) {
+                    when (error) {
+                        is WaaFailure.RegionUnsupported, is WaaFailure.VerificationRequired, is WaaFailure.AuthRequired, is WaaFailure.NotSignedIn ->
+                            throw mapWaaFailure(error)
+                        else -> {
+                            val detail = "自动确认 AI Studio 使用条款失败：${error.message}"
+                            logs.log("Session", "[${account.label}] $detail", LogLevel.WARN)
+                            throw GatewayFailure(502, detail)
+                        }
+                    }
+                } catch (error: CancellationException) {
+                    throw error
+                } catch (error: Exception) {
+                    if (error is RegionPaused || error is VerificationRequiredFailure || error is AuthRequiredFailure || error is RendererGone) {
+                        throw error
+                    }
+                    checkUsable(account)
+                    val detail = "自动确认 AI Studio 使用条款失败：${error.message ?: error.javaClass.simpleName}"
+                    logs.log("Session", "[${account.label}] $detail", LogLevel.WARN)
+                    throw GatewayFailure(502, detail)
+                }
+            }
+
             checkUsable(account)
             requireOpen()
 

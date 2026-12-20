@@ -102,7 +102,7 @@ internal fun captureSyntaxScalarColor(): Color = themeColor(0xFFB0560B, 0xFFF2B3
 @Composable
 internal fun tierColor(tier: AccountTier): Color = when (tier) {
     AccountTier.FREE -> thinkingColor()
-    AccountTier.PRO -> themeColor(0xFF2563EB, 0xFF60A5FA)
-    AccountTier.ULTRA -> themeColor(0xFFDC2626, 0xFFF87171)
+    AccountTier.PRO, AccountTier.PRO_TRIAL -> themeColor(0xFF2563EB, 0xFF60A5FA)
+    AccountTier.ULTRA, AccountTier.ULTRA_TRIAL -> themeColor(0xFFDC2626, 0xFFF87171)
     AccountTier.UNKNOWN -> MaterialTheme.colorScheme.onSurfaceVariant
 }

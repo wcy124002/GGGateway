@@ -1186,7 +1186,7 @@ internal fun QuotaSettingsScreen(
 
     val heldTierSummary = remember(preferences.accounts) {
         val counts = preferences.accounts.filter { it.tier != AccountTier.UNKNOWN }.groupingBy { it.tier }.eachCount()
-        val parts = listOf(AccountTier.ULTRA, AccountTier.PRO, AccountTier.FREE).mapNotNull { tier ->
+        val parts = listOf(AccountTier.ULTRA, AccountTier.ULTRA_TRIAL, AccountTier.PRO, AccountTier.PRO_TRIAL, AccountTier.FREE).mapNotNull { tier ->
             counts[tier]?.takeIf { it > 0 }?.let { "${tier.label} ×$it" }
         }
         if (parts.isEmpty()) null else "你的账号：${parts.joinToString(" · ")}"

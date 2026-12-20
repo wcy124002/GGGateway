@@ -881,7 +881,7 @@ struct QuotaSettingsView: View {
         for account in pool.accounts where account.session.accountTier != .unknown {
             counts[account.session.accountTier, default: 0] += 1
         }
-        let parts = [AccountTier.ultra, .pro, .free].compactMap { tier -> String? in
+        let parts = [AccountTier.ultra, .ultraTrial, .pro, .proTrial, .free].compactMap { tier -> String? in
             guard let n = counts[tier], n > 0 else { return nil }
             return "\(tier.displayName) ×\(n)"
         }

@@ -234,9 +234,21 @@ internal class ResponseConversion(
     private fun openAIChunk(delta: JsonObject, finish: String? = null) = objectOf(*openAIFields("chat.completion.chunk"),
         "choices" to wireList(objectOf("index" to value(0), "delta" to delta, "finish_reason" to (value(finish) ?: JsonNull))))
 
-    private fun openAITool(part: JsonObject, index: Int?) = objectOf("id" to value(part["functionCall"]["id"].text), "type" to value("function"),
-        "index" to value(index), "function" to objectOf("name" to value(part["functionCall"]["name"].text),
-            "arguments" to value(part["functionCall"]["args"]?.toString() ?: "{}")))
+    private fun openAITool(part: JsonObject, index: Int?): JsonObject {
+        val signature = part["thoughtSignature"].text?.trim()?.takeIf(String::isNotEmpty)
+        return objectOf(
+            "id" to value(part["functionCall"]["id"].text),
+            "type" to value("function"),
+            "index" to value(index),
+            "function" to objectOf(
+                "name" to value(part["functionCall"]["name"].text),
+                "arguments" to value(part["functionCall"]["args"]?.toString() ?: "{}"),
+            ),
+            "extra_content" to signature?.let {
+                objectOf("google" to objectOf("thought_signature" to value(it)))
+            },
+        )
+    }
 
     private suspend fun startOpenAI(emit: suspend (OutputEvent) -> Unit) {
         if (!started) {

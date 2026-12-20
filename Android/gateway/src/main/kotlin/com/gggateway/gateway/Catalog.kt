@@ -15,9 +15,12 @@ data class CatalogModel(
     val continuationLimit: Long? = null,
     val minimumTier: AccountTier? = null,
     val thinkingLevels: List<String>? = null,
+    val requiresPaidPlan: Boolean? = null,
 ) {
     val id: String get() = "pg-$name"
     val totalOutput: Long? get() = continuationLimit ?: outputLimit
+    val effectiveRequiresPaidPlan: Boolean
+        get() = requiresPaidPlan ?: Catalog.builtInRequiresPaidPlan(name)
 
     val effectiveThinkingLevels: List<String>
         get() {
@@ -52,10 +55,17 @@ data class CatalogModel(
         }
     }
 
-    fun availableTo(tier: AccountTier) = when (minimumTier) {
-        null -> true
-        AccountTier.UNKNOWN -> false
-        else -> tier == AccountTier.UNKNOWN || tier >= minimumTier
+    fun availableTo(tier: AccountTier): Boolean {
+        if (minimumTier == AccountTier.UNKNOWN) return false
+        if (tier == AccountTier.UNKNOWN) return true
+        val required = minimumTier ?: return !(effectiveRequiresPaidPlan && tier.isTrial)
+        if (effectiveRequiresPaidPlan && tier.isTrial) return false
+        return when (required.quotaTier) {
+            AccountTier.ULTRA -> tier == AccountTier.ULTRA || tier == AccountTier.ULTRA_TRIAL
+            AccountTier.PRO -> tier == AccountTier.PRO || tier == AccountTier.PRO_TRIAL ||
+                tier == AccountTier.ULTRA || tier == AccountTier.ULTRA_TRIAL
+            else -> true
+        }
     }
 
     companion object {
@@ -163,6 +173,8 @@ data class Catalog(val entries: List<CatalogEntry>, val usesDefaults: Boolean) {
         fun fallbackThinkingLevels(model: String): List<String> {
             val lower = model.trim().lowercase()
             return when {
+                lower == "gemini-helium" ->
+                    listOf("MINIMAL", "LOW", "MEDIUM", "HIGH", "XHIGH")
                 lower == "gemini-4-hydrogen" || lower == "gemini-4-neon" ->
                     listOf("LOW", "MEDIUM", "HIGH", "XHIGH")
                 lower in setOf("gemini-3-flash-preview", "gemini-3.1-flash-lite", "gemini-3.5-flash-lite", "gemini-3.6-flash") ->
@@ -202,10 +214,17 @@ data class Catalog(val entries: List<CatalogEntry>, val usesDefaults: Boolean) {
             return canonical in defaultUpstreamModels
         }
 
+        fun builtInRequiresPaidPlan(upstreamModel: String): Boolean = when (canonicalUpstreamModel(upstreamModel)) {
+            "gemini-4-neon", "gemini-4-carbon" -> true
+            else -> false
+        }
+
         fun builtInTierAllows(upstreamModel: String, tier: AccountTier): Boolean {
             if (tier == AccountTier.UNKNOWN) return true
             return when (canonicalUpstreamModel(upstreamModel)) {
-                "gemini-4-neon", "gemini-3.1-pro-preview" -> tier == AccountTier.PRO || tier == AccountTier.ULTRA
+                "gemini-4-neon" -> tier == AccountTier.PRO || tier == AccountTier.ULTRA
+                "gemini-3.1-pro-preview" -> tier == AccountTier.PRO || tier == AccountTier.PRO_TRIAL ||
+                    tier == AccountTier.ULTRA || tier == AccountTier.ULTRA_TRIAL
                 "gemini-4-carbon" -> tier == AccountTier.ULTRA
                 else -> true
             }
@@ -245,10 +264,12 @@ data class Catalog(val entries: List<CatalogEntry>, val usesDefaults: Boolean) {
                 } else {
                     emptyList()
                 }
+                val requiresPaidPlan = row[95].boolean == true || row[95].integer == 1
                 CatalogModel(name, row[3].text ?: name, row[2].text, row[4].text, row[5].long, limit,
                     listOfNotNull(row[85].long, limit).firstOrNull { it > 0 }.takeIf { 91 in capabilities },
                     if (3 in modes) AccountTier.PRO else AccountTier.ULTRA.takeIf { 4 in modes },
-                    thinkingLevels)
+                    thinkingLevels,
+                    requiresPaidPlan)
             }.distinctBy { it.name }
         }
 
@@ -268,6 +289,7 @@ data class Catalog(val entries: List<CatalogEntry>, val usesDefaults: Boolean) {
                         previous == null || ids.isEmpty() && eligible -> candidate
                         ids.isEmpty() && candidate.minimumTier == AccountTier.PRO -> previous.model.copy(
                             minimumTier = AccountTier.PRO,
+                            requiresPaidPlan = candidate.effectiveRequiresPaidPlan,
                             thinkingLevels = previous.model.thinkingLevels ?: candidate.thinkingLevels,
                         )
                         (eligible || ids.isEmpty()) &&
@@ -278,16 +300,16 @@ data class Catalog(val entries: List<CatalogEntry>, val usesDefaults: Boolean) {
                     entries[candidate.name] = CatalogEntry(model, if (eligible) ids + account.id else ids)
                 }
             }
-            if (defaults && loggedIn.isEmpty()) return Catalog(builtIn.map { CatalogEntry(it.copy(minimumTier = null), emptySet()) }, true)
+            if (defaults && loggedIn.isEmpty()) return Catalog(builtIn.map { CatalogEntry(it.copy(minimumTier = null, requiresPaidPlan = false), emptySet()) }, true)
             return Catalog(entries.values.sortedBy { it.model.name }, defaults)
         }
 
         private val builtIn = listOf("gemini-3-flash-preview", "gemini-3.1-flash-lite", "gemini-3.1-pro-preview",
             "gemini-3.5-flash-lite", "gemini-3.6-flash", "gemini-3.8-flash", "gemini-4-carbon",
-            "gemini-4-hydrogen", "gemini-4-neon").map { name ->
+            "gemini-4-hydrogen", "gemini-4-neon", "gemini-helium").map { name ->
             val limit = when (name) {
                 "gemini-4-carbon" -> 32_768L
-                "gemini-4-hydrogen", "gemini-4-neon" -> 65_536L
+                "gemini-4-hydrogen", "gemini-4-neon", "gemini-helium" -> 65_536L
                 else -> null
             }
             val tier = when (name) {
@@ -295,12 +317,14 @@ data class Catalog(val entries: List<CatalogEntry>, val usesDefaults: Boolean) {
                 "gemini-4-carbon" -> AccountTier.ULTRA
                 else -> null
             }
+            val requiresPaidPlan = builtInRequiresPaidPlan(name)
             CatalogModel(
                 name = name,
                 outputLimit = limit,
                 continuationLimit = limit?.let { 1_048_576L },
                 minimumTier = tier,
                 thinkingLevels = fallbackThinkingLevels(name),
+                requiresPaidPlan = requiresPaidPlan,
             )
         }
 

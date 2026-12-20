@@ -916,7 +916,11 @@ internal fun GatewayPreferences.availableAccountCount(now: Long, unsupportedAcco
         it.id !in unsupportedAccountIds && it.available && it.cooldown("", now) == null
     }
 
-private fun tierRequirement(tier: AccountTier) = if (tier == AccountTier.UNKNOWN) "等级要求未知" else "需 ${tier.label}"
+private fun tierRequirement(tier: AccountTier, requiresPaidPlan: Boolean = false) = when {
+    tier == AccountTier.UNKNOWN -> "等级要求未知"
+    requiresPaidPlan -> "需付费 ${tier.label}"
+    else -> "需 ${tier.label}"
+}
 
 @Composable
 internal fun CatalogToolbar(accounts: List<Account>, phase: GatewayPhase) {
@@ -1005,7 +1009,7 @@ internal fun ModelDirectory(runtime: BridgeRuntime, nav: BridgeNavigation, accou
                         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
                             val secondary = MaterialTheme.colorScheme.onSurfaceVariant
                             val limitStyle = MaterialTheme.typography.bodySmall.copy(fontFeatureSettings = "tnum")
-                            ModelTitle(entry.model.displayName, entry.requiresTier, MaterialTheme.typography.bodyLarge)
+                            ModelTitle(entry.model.displayName, entry.requiresTier, entry.model.effectiveRequiresPaidPlan, MaterialTheme.typography.bodyLarge)
                             Text(entry.model.id, style = MaterialTheme.typography.bodySmall, fontFamily = FontFamily.Monospace,
                                 color = secondary)
                             entry.model.inputLimit?.let { Text("输入 ${number(it)}", style = limitStyle, color = secondary) }
@@ -1027,11 +1031,11 @@ internal fun ModelDirectory(runtime: BridgeRuntime, nav: BridgeNavigation, accou
 }
 
 @Composable
-private fun ModelTitle(name: String, tier: AccountTier?, style: TextStyle) {
+private fun ModelTitle(name: String, tier: AccountTier?, requiresPaidPlan: Boolean, style: TextStyle) {
     Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
         Text(name, Modifier.weight(1f, fill = false), style = style, fontWeight = FontWeight.SemiBold,
             maxLines = 2, overflow = TextOverflow.Ellipsis)
-        tier?.let { Badge(tierRequirement(it), tierColor(it)) }
+        tier?.let { Badge(tierRequirement(it, requiresPaidPlan), tierColor(it)) }
     }
 }
 
@@ -1045,7 +1049,7 @@ internal fun ModelDetail(accounts: List<Account>, id: String) {
     LazyColumn(contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
         item {
             GatewayCard {
-                ModelTitle(model.displayName, entry.requiresTier, MaterialTheme.typography.titleLarge)
+                ModelTitle(model.displayName, entry.requiresTier, model.effectiveRequiresPaidPlan, MaterialTheme.typography.titleLarge)
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {

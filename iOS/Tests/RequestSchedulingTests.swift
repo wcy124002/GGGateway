@@ -237,6 +237,112 @@ final class RequestSchedulingTests: XCTestCase {
         XCTAssertEqual(client.activeCallCountForTesting, 0)
     }
 
+    @MainActor
+    func testSelectCandidatesExcludesIneligibleTrialAccountsAndKeepsUnknownFallback() throws {
+        func makeAccount(label: String, tier: AccountTier, cooledModel: String? = nil) -> AccountProfile {
+            var session = StoredSession()
+            session.accountTier = tier
+            session.cookies = [
+                AuthCookieRecord(name: "SAPISID", value: "tok-\(label)", domain: ".google.com", path: "/")
+            ]
+            var cooldowns: [String: CooldownEntry] = [:]
+            if let cooledModel {
+                cooldowns[cooledModel] = CooldownEntry(until: Date().addingTimeInterval(300), reason: "Limit")
+            }
+            return AccountProfile(id: UUID(), label: label, session: session, cooldowns: cooldowns)
+        }
+
+        let paidPro = makeAccount(label: "PaidPro", tier: .pro)
+        let proTrial = makeAccount(label: "ProTrial", tier: .proTrial)
+        let unknownAcc = makeAccount(label: "Unknown", tier: .unknown)
+        let neonModel = PlaygroundCatalogModel(
+            upstreamModel: "gemini-4-neon", displayName: "Gemini 4 Neon",
+            accessModes: [3], thinkingLevels: ["LOW", "HIGH"], requiresPaidPlan: true
+        )
+        var neonEntry = PlaygroundCatalogEntry(model: neonModel)
+        neonEntry.add(neonModel, accountID: paidPro.id, tier: .pro)
+        neonEntry.add(neonModel, accountID: proTrial.id, tier: .proTrial)
+        let neonSpec = try XCTUnwrap(PlaygroundModelCatalog.resolve("pg-gemini-4-neon", discoveredEntries: [neonEntry]))
+
+        let pool = WebViewSignerPool(config: .default)
+
+        // 1. Pro + ProTrial + Unknown -> Pro first, Unknown as fallback, ProTrial strictly excluded;
+        // disabled and never-logged-in accounts are excluded silently without emitting skip events.
+        var disabledPro = makeAccount(label: "DisabledPro", tier: .pro)
+        disabledPro.isEnabled = false
+        let unsignedAcc = AccountProfile(id: UUID(), label: "Unsigned", session: StoredSession())
+        var reloginAcc = makeAccount(label: "Relogin", tier: .pro)
+        reloginAcc.loginRequired = true
+        pool.setAccountsForTesting([disabledPro, unsignedAcc, reloginAcc, paidPro, proTrial, unknownAcc])
+        var skipped: [(String, String)] = []
+        if case .ready(let ordered) = pool.selectCandidates(for: neonSpec, onSkip: { skipped.append(($0, $1)) }) {
+            XCTAssertEqual(ordered.map(\.id), [paidPro.id, unknownAcc.id])
+            XCTAssertFalse(skipped.contains(where: { $0.0 == "DisabledPro" || $0.0 == "Unsigned" }))
+            XCTAssertTrue(skipped.contains(where: { $0.0 == "Relogin" && $0.1 == "需重新登录" }))
+            XCTAssertTrue(skipped.contains(where: { $0.0 == "ProTrial" }))
+        } else {
+            XCTFail("Expected ready candidates")
+        }
+
+        // 2. PaidPro in cooldown + healthy ProTrial -> allInCooldown (must NOT fall back to ProTrial!).
+        let cooledPro = makeAccount(label: "CooledPro", tier: .pro, cooledModel: "gemini-4-neon")
+        pool.setAccountsForTesting([cooledPro, proTrial])
+        if case .allInCooldown = pool.selectCandidates(for: neonSpec) {
+            // expected
+        } else {
+            XCTFail("Expected allInCooldown instead of falling back to ProTrial")
+        }
+
+        // 3. Only ProTrial account -> tierNotSatisfied(pro, requiresPaidPlan: true).
+        pool.setAccountsForTesting([proTrial])
+        if case .tierNotSatisfied(let req, let paidOnly) = pool.selectCandidates(for: neonSpec) {
+            XCTAssertEqual(req, .pro)
+            XCTAssertTrue(paidOnly)
+        } else {
+            XCTFail("Expected tierNotSatisfied for ProTrial-only pool requesting Neon")
+        }
+
+        // 4. ProTrial requesting 3.1-pro-preview (not paid-only) -> allowed!
+        let pro31Spec = try XCTUnwrap(PlaygroundModelCatalog.resolve("pg-gemini-3.1-pro-preview"))
+        if case .ready(let ordered) = pool.selectCandidates(for: pro31Spec) {
+            XCTAssertEqual(ordered.map(\.id), [proTrial.id])
+        } else {
+            XCTFail("Expected ProTrial to be allowed for gemini-3.1-pro-preview")
+        }
+
+        // 5. Mixed catalogs: PaidPro's catalog has requiresPaidPlan=false, while ProTrial's own catalog has
+        // requiresPaidPlan=true -> ProTrial must STILL be excluded even if PaidPro is in cooldown!
+        let neonNoPaidFlag = PlaygroundCatalogModel(
+            upstreamModel: "gemini-4-neon", displayName: "Gemini 4 Neon",
+            accessModes: [3], thinkingLevels: ["LOW", "HIGH"], requiresPaidPlan: false
+        )
+        var mixedEntry = PlaygroundCatalogEntry(model: neonNoPaidFlag)
+        mixedEntry.add(neonNoPaidFlag, accountID: cooledPro.id, tier: .pro)
+        mixedEntry.add(neonModel, accountID: proTrial.id, tier: .proTrial)
+        let mixedSpec = try XCTUnwrap(PlaygroundModelCatalog.resolve("pg-gemini-4-neon", discoveredEntries: [mixedEntry]))
+        XCTAssertFalse(mixedSpec.requiresPaidPlan)
+        pool.setAccountsForTesting([cooledPro, proTrial])
+        if case .allInCooldown = pool.selectCandidates(for: mixedSpec) {
+            // expected
+        } else {
+            XCTFail("Expected ProTrial to remain excluded by its own catalog policy when PaidPro is cooling down")
+        }
+
+        // 6. Reverse mixed catalogs: PaidPro has requiresPaidPlan=true, while ProTrial's own catalog has
+        // requiresPaidPlan=false -> ProTrial must NOT be falsely excluded.
+        var reverseEntry = PlaygroundCatalogEntry(model: neonModel)
+        reverseEntry.add(neonModel, accountID: cooledPro.id, tier: .pro)
+        reverseEntry.add(neonNoPaidFlag, accountID: proTrial.id, tier: .proTrial)
+        let reverseSpec = try XCTUnwrap(PlaygroundModelCatalog.resolve("pg-gemini-4-neon", discoveredEntries: [reverseEntry]))
+        XCTAssertTrue(reverseSpec.requiresPaidPlan)
+        pool.setAccountsForTesting([cooledPro, proTrial])
+        if case .ready(let ordered) = pool.selectCandidates(for: reverseSpec) {
+            XCTAssertEqual(ordered.map(\.id), [proTrial.id])
+        } else {
+            XCTFail("Expected ProTrial to stay eligible when its own catalog allows Trial")
+        }
+    }
+
     private enum TestError: Error {
         case refresh
     }

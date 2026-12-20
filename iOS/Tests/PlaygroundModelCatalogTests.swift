@@ -462,19 +462,103 @@ final class PlaygroundModelCatalogTests: XCTestCase {
         XCTAssertEqual(AccountTier.parseBenefitTierResponse(")]}'\n[]"), .free)
         XCTAssertEqual(AccountTier.parseBenefitTierResponse("[0]"), .free)
         XCTAssertEqual(AccountTier.parseBenefitTierResponse("[1]"), .pro)
+        XCTAssertEqual(AccountTier.parseBenefitTierResponse("[1,null,1]"), .pro)
+        XCTAssertEqual(AccountTier.parseBenefitTierResponse("[1,null,0]"), .proTrial)
         XCTAssertEqual(AccountTier.parseBenefitTierResponse("[2]"), .ultra)
+        XCTAssertEqual(AccountTier.parseBenefitTierResponse("[2,null,1]"), .ultra)
+        XCTAssertEqual(AccountTier.parseBenefitTierResponse("[2,null,0]"), .ultraTrial)
         XCTAssertEqual(AccountTier.parseBenefitTierResponse("[3]"), .free)
         XCTAssertNil(AccountTier.parseBenefitTierResponse("[99]"))
         XCTAssertNil(AccountTier.parseBenefitTierResponse("{}"))
         XCTAssertNil(AccountTier.parseBenefitTierResponse(""))
 
+        XCTAssertEqual(AccountTier.proTrial.displayName, "ProTrial")
+        XCTAssertEqual(AccountTier.ultraTrial.displayName, "UltraTrial")
+        XCTAssertEqual(AccountTier.proTrial.headerValue, "TIER1")
+        XCTAssertEqual(AccountTier.ultraTrial.headerValue, "TIER2")
+        XCTAssertEqual(AccountTier.proTrial.mergingHeaderTier(.pro), .proTrial)
+        XCTAssertEqual(AccountTier.ultraTrial.mergingHeaderTier(.ultra), .ultraTrial)
+        XCTAssertEqual(AccountTier.proTrial.mergingHeaderTier(.ultra), .ultra)
+
         let legacySession = try JSONDecoder().decode(StoredSession.self, from: Data(#"{"accountTier":"plus"}"#.utf8))
         XCTAssertEqual(legacySession.accountTier, .free)
         XCTAssertNil(legacySession.accountTier.headerValue)
+
+        var neonRow = modelRow("gemini-4-neon")
+        neonRow[82] = .array([.int(1), .int(3)])
+        neonRow[95] = .int(1)
+        var pro31Row = modelRow("gemini-3.1-pro-preview")
+        pro31Row[82] = .array([.int(1), .int(3)])
+        var carbonRow = modelRow("gemini-4-carbon")
+        carbonRow[82] = .array([.int(1), .int(4)])
+        carbonRow[95] = .int(1)
+        let hydrogenRow = modelRow("gemini-4-hydrogen")
+
+        let data = try JSONValue.array([.array([.array(neonRow), .array(pro31Row), .array(carbonRow), .array(hydrogenRow)])]).encodedData()
+        let parsed = try PlaygroundCatalogModel.parseListModels(data)
+        let byName = Dictionary(uniqueKeysWithValues: parsed.map { ($0.upstreamModel, $0) })
+
+        let neon = try XCTUnwrap(byName["gemini-4-neon"])
+        let pro31 = try XCTUnwrap(byName["gemini-3.1-pro-preview"])
+        let carbon = try XCTUnwrap(byName["gemini-4-carbon"])
+        let hydrogen = try XCTUnwrap(byName["gemini-4-hydrogen"])
+
+        XCTAssertTrue(neon.requiresPaidPlan)
+        XCTAssertFalse(pro31.requiresPaidPlan)
+        XCTAssertTrue(carbon.requiresPaidPlan)
+
+        XCTAssertFalse(neon.isAvailable(to: .proTrial))
+        XCTAssertFalse(neon.isAvailable(to: .ultraTrial))
+        XCTAssertTrue(neon.isAvailable(to: .pro))
+        XCTAssertTrue(neon.isAvailable(to: .ultra))
+
+        XCTAssertTrue(pro31.isAvailable(to: .proTrial))
+        XCTAssertTrue(pro31.isAvailable(to: .ultraTrial))
+        XCTAssertFalse(pro31.isAvailable(to: .free))
+
+        XCTAssertFalse(carbon.isAvailable(to: .ultraTrial))
+        XCTAssertTrue(carbon.isAvailable(to: .ultra))
+        XCTAssertTrue(hydrogen.isAvailable(to: .proTrial))
+
+        // P2-2: Paid-only models must advertise "需付费 Pro/Ultra", while Trial-compatible models keep "需 Pro".
+        var neonEntry = PlaygroundCatalogEntry(model: neon)
+        neonEntry.add(neon, accountID: UUID(), tier: .proTrial)
+        XCTAssertEqual(neonEntry.requiredTierLabel, "需付费 Pro")
+
+        var pro31Entry = PlaygroundCatalogEntry(model: pro31)
+        pro31Entry.add(pro31, accountID: UUID(), tier: .free)
+        XCTAssertEqual(pro31Entry.requiredTierLabel, "需 Pro")
+
+        var carbonEntry = PlaygroundCatalogEntry(model: carbon)
+        carbonEntry.add(carbon, accountID: UUID(), tier: .ultraTrial)
+        XCTAssertEqual(carbonEntry.requiredTierLabel, "需付费 Ultra")
+
+        // P1-2: Legacy cached catalog JSON (missing requiresPaidPlan) falls back to built-in paid restrictions,
+        // while fresh JSON with explicit requiresPaidPlan=false trusts the server response.
+        let legacyNeon = try JSONDecoder().decode(
+            PlaygroundCatalogModel.self,
+            from: Data(#"{"upstreamModel":"gemini-4-neon","displayName":"Gemini 4 Neon","accessModes":[3]}"#.utf8)
+        )
+        XCTAssertTrue(legacyNeon.requiresPaidPlan)
+        XCTAssertFalse(legacyNeon.isAvailable(to: .proTrial))
+
+        let legacyPro31 = try JSONDecoder().decode(
+            PlaygroundCatalogModel.self,
+            from: Data(#"{"upstreamModel":"gemini-3.1-pro-preview","displayName":"Gemini 3.1 Pro","accessModes":[3]}"#.utf8)
+        )
+        XCTAssertFalse(legacyPro31.requiresPaidPlan)
+        XCTAssertTrue(legacyPro31.isAvailable(to: .proTrial))
+
+        let liveNeonUnlocked = try JSONDecoder().decode(
+            PlaygroundCatalogModel.self,
+            from: Data(#"{"upstreamModel":"gemini-4-neon","displayName":"Gemini 4 Neon","accessModes":[3],"requiresPaidPlan":false}"#.utf8)
+        )
+        XCTAssertFalse(liveNeonUnlocked.requiresPaidPlan)
+        XCTAssertTrue(liveNeonUnlocked.isAvailable(to: .proTrial))
     }
 
     private func modelRow(_ id: String) -> [JSONValue] {
-        var row = Array(repeating: JSONValue.null, count: 91)
+        var row = Array(repeating: JSONValue.null, count: 96)
         row[0] = .string("models/\(id)")
         row[7] = .array([.string("generateContent")])
         row[64] = .array([.int(1)])

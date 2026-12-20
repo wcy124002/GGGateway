@@ -12,6 +12,7 @@ struct PlaygroundCatalogModel: Codable, Equatable, Sendable {
     var continuedOutputTokenLimit: Int64?
     var accessModes: Set<Int> = []
     var thinkingLevels: [String]?
+    var requiresPaidPlan: Bool = false
 
     var id: String { "pg-\(upstreamModel)" }
     var totalOutputTokenLimit: Int64? { continuedOutputTokenLimit ?? outputTokenLimit }
@@ -44,8 +45,17 @@ struct PlaygroundCatalogModel: Codable, Equatable, Sendable {
     }
 
     func isAvailable(to tier: AccountTier) -> Bool {
-        guard let minimumTier, tier != .unknown else { return true }
-        return tier == .ultra || (minimumTier == .pro && tier == .pro)
+        guard tier != .unknown else { return true }
+        if requiresPaidPlan && tier.isTrial { return false }
+        guard let minimumTier else { return true }
+        switch minimumTier.quotaTier {
+        case .ultra:
+            return tier == .ultra || tier == .ultraTrial
+        case .pro:
+            return tier == .pro || tier == .proTrial || tier == .ultra || tier == .ultraTrial
+        default:
+            return true
+        }
     }
 
     // ListModels field 72[6] thinking level enum codes (5 is EXTRA_HIGH, represented internally as XHIGH).
@@ -120,6 +130,7 @@ struct PlaygroundCatalogModel: Codable, Equatable, Sendable {
             // The Playground reads the continuation ceiling from Model field 86, not the context size.
             let outputLimit = row[6]?.int64Value
             let continuedLimit = [row[85]?.int64Value, outputLimit].compactMap { $0 }.first { $0 > 0 }
+            let requiresPaidPlan = row[95]?.boolValue == true || row[95]?.intValue == 1
             return Self(
                 upstreamModel: id,
                 displayName: row[3]?.stringValue ?? id,
@@ -129,7 +140,8 @@ struct PlaygroundCatalogModel: Codable, Equatable, Sendable {
                 outputTokenLimit: outputLimit,
                 continuedOutputTokenLimit: capabilities.contains(91) ? continuedLimit : nil,
                 accessModes: Set((row[82]?.arrayValue ?? []).compactMap(\.intValue)).intersection([3, 4]),
-                thinkingLevels: parsedThinkingLevels
+                thinkingLevels: parsedThinkingLevels,
+                requiresPaidPlan: requiresPaidPlan
             )
         }
     }
@@ -195,7 +207,7 @@ extension PlaygroundCatalogModel {
     private enum CodingKeys: String, CodingKey {
         case upstreamModel, displayName, version, description
         case inputTokenLimit, outputTokenLimit, continuedOutputTokenLimit
-        case accessModes, thinkingLevels
+        case accessModes, thinkingLevels, requiresPaidPlan
     }
 
     init(from decoder: Decoder) throws {
@@ -209,6 +221,8 @@ extension PlaygroundCatalogModel {
         continuedOutputTokenLimit = try c.decodeIfPresent(Int64.self, forKey: .continuedOutputTokenLimit)
         accessModes = try c.decodeIfPresent(Set<Int>.self, forKey: .accessModes) ?? []
         thinkingLevels = try c.decodeIfPresent([String].self, forKey: .thinkingLevels)
+        requiresPaidPlan = try c.decodeIfPresent(Bool.self, forKey: .requiresPaidPlan)
+            ?? PlaygroundModelCatalog.builtInRequiresPaidPlan(for: upstreamModel)
     }
 }
 
@@ -234,10 +248,15 @@ enum PlaygroundCatalogFilter: String, CaseIterable, Identifiable {
 struct PlaygroundCatalogEntry: Identifiable {
     private(set) var model: PlaygroundCatalogModel
     private(set) var accountIDs: Set<UUID> = []
+    private(set) var accountPolicies: [UUID: ModelTierPolicy] = [:]
     private var minimumTier: AccountTier?
 
     var id: String { model.id }
     var requiredTier: AccountTier? { accountIDs.isEmpty ? minimumTier : nil }
+    var requiredTierLabel: String? {
+        guard let tier = requiredTier else { return nil }
+        return model.requiresPaidPlan ? "需付费 \(tier.displayName)" : "需 \(tier.displayName)"
+    }
 
     init(model: PlaygroundCatalogModel) {
         self.model = model
@@ -245,8 +264,15 @@ struct PlaygroundCatalogEntry: Identifiable {
     }
 
     mutating func add(_ candidate: PlaygroundCatalogModel, accountID: UUID, tier: AccountTier) {
+        accountPolicies[accountID] = ModelTierPolicy(
+            minimumTier: candidate.minimumTier,
+            requiresPaidPlan: candidate.requiresPaidPlan
+        )
         if candidate.minimumTier == .pro {
             minimumTier = .pro
+            if accountIDs.isEmpty {
+                model.requiresPaidPlan = candidate.requiresPaidPlan
+            }
         }
         if candidate.isAvailable(to: tier) {
             if accountIDs.isEmpty {
@@ -271,7 +297,12 @@ struct PlaygroundCatalogEntry: Identifiable {
             if let required = minimumTier ?? model.minimumTier {
                 let tier = account.session.accountTier
                 guard tier != .unknown else { return true }
-                return tier == .ultra || (required == .pro && tier == .pro)
+                if model.requiresPaidPlan && tier.isTrial { return false }
+                switch required.quotaTier {
+                case .ultra: return tier == .ultra || tier == .ultraTrial
+                case .pro: return tier == .pro || tier == .proTrial || tier == .ultra || tier == .ultraTrial
+                default: return true
+                }
             }
         }
         return model.isAvailable(to: account.session.accountTier) && account.supportsTierPriority(for: model.upstreamModel)

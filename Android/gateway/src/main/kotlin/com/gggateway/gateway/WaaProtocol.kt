@@ -57,9 +57,24 @@ data class WaaPageMetadata(
     val finalUrl: String,
 )
 
+data class WaaPendingTermsAcceptance(
+    val primaryVersion: Long,
+    val secondaryVersion: Long?,
+    val surface: Int,
+) {
+    val signingPlaintext: String
+        get() = "accept_terms $primaryVersion ${secondaryVersion ?: 0L} 0 $surface"
+
+    val signingDigest: String
+        get() = WaaProtocol.sha256Hex(signingPlaintext)
+
+    fun payloadJson(proof: String? = null): String =
+        WaaProtocol.encodeTermsAcceptancePayload(primaryVersion, secondaryVersion, surface, proof)
+}
+
 data class WaaLoggingContextResult(
     val extensionHeader: String,
-    val acceptTermsBody: String?,
+    val pendingTerms: WaaPendingTermsAcceptance?,
 )
 
 data class WaaRawExchange(
@@ -97,6 +112,7 @@ object WaaProtocol {
     private const val TERMS_ACCEPTED_FIELD = 5
     private const val TERMS_SECONDARY_VERSION_FIELD = 6
     private const val TERMS_SURFACE_FIELD = 8
+    private const val TERMS_PROOF_FIELD = 11
 
     private val apiKeyRegex = Regex(""""WIu0Nc":"([^"]{10,256})"""")
     private val emailRegex = Regex(""""oPEP7c":"([^"@\s]+@[^"\s]+)"""")
@@ -107,6 +123,10 @@ object WaaProtocol {
         val raw = UUID.randomUUID().toString().lowercase(Locale.ROOT).toByteArray(Charsets.UTF_8)
         return "v1_${Base64.getEncoder().encodeToString(raw)}"
     }
+
+    fun sha256Hex(text: String): String =
+        MessageDigest.getInstance("SHA-256").digest(text.toByteArray(Charsets.UTF_8))
+            .joinToString("") { "%02x".format(it) }
 
     fun sha256Base64Url(data: ByteArray): String =
         Base64.getUrlEncoder().withoutPadding().encodeToString(MessageDigest.getInstance("SHA-256").digest(data))
@@ -235,36 +255,35 @@ object WaaProtocol {
         return out.toByteArray()
     }
 
-    private data class LoggingContextTermsState(
-        val accepted: Boolean,
-        val primaryVersion: Long,
-        val secondaryVersion: Long?,
-        val onboardingCode: Long?,
-    )
-
-    private fun parseTermsState(loggingContextRaw: String): LoggingContextTermsState? {
+    fun parsePendingTerms(loggingContextRaw: String): WaaPendingTermsAcceptance? {
         val fields = runCatching { parseJson(stripXssiPrefix(loggingContextRaw)) as? JsonArray }.getOrNull()
             ?: return null
         if (fields.size <= 6 || fields[5] == JsonNull || fields[6] == JsonNull) return null
         val accepted = fields[5].boolean ?: fields[5].long?.let { it != 0L } ?: return null
-        val primaryVersion = fields[6].long ?: 0L
-        val secondaryVersion = fields.getOrNull(14)?.long?.takeIf { it != 0L }
+        if (accepted) return null
+        val primaryVersion = fields[6].long?.takeIf { it >= 0L } ?: return null
+        val secondaryVersion = fields.getOrNull(14)?.long?.takeIf { it > 0L }
         val onboardingCode = fields.getOrNull(9)?.takeIf { it != JsonNull }?.long
-        return LoggingContextTermsState(accepted, primaryVersion, secondaryVersion, onboardingCode)
+        val surface = if (onboardingCode == null || onboardingCode == 0L) 5 else 1
+        return WaaPendingTermsAcceptance(primaryVersion, secondaryVersion, surface)
     }
 
-    fun buildTermsAcceptancePayload(loggingContextRaw: String): String? {
-        val state = parseTermsState(loggingContextRaw) ?: return null
-        if (state.accepted) return null
-        val surface = if (state.onboardingCode == null || state.onboardingCode == 0L) 5 else 1
-        return wire(
-            TERMS_USER_FIELD to value("users/me"),
-            TERMS_PRIMARY_VERSION_FIELD to value(state.primaryVersion.takeIf { it != 0L }),
-            TERMS_ACCEPTED_FIELD to value(1),
-            TERMS_SECONDARY_VERSION_FIELD to value(state.secondaryVersion),
-            TERMS_SURFACE_FIELD to value(surface),
-        ).toString()
-    }
+    internal fun encodeTermsAcceptancePayload(
+        primaryVersion: Long,
+        secondaryVersion: Long?,
+        surface: Int,
+        proof: String? = null,
+    ): String = wire(
+        TERMS_USER_FIELD to value("users/me"),
+        TERMS_PRIMARY_VERSION_FIELD to value(primaryVersion.takeIf { it > 0L }),
+        TERMS_ACCEPTED_FIELD to value(1),
+        TERMS_SECONDARY_VERSION_FIELD to value(secondaryVersion?.takeIf { it > 0L }),
+        TERMS_SURFACE_FIELD to value(surface),
+        TERMS_PROOF_FIELD to value(proof?.trim()?.takeIf(String::isNotEmpty)),
+    ).toString()
+
+    fun buildTermsAcceptancePayload(loggingContextRaw: String, proof: String? = null): String? =
+        parsePendingTerms(loggingContextRaw)?.payloadJson(proof)
 
     fun extractPageMetadata(html: String, finalUrl: String = Playground.chatUrl(0)): WaaPageMetadata {
         val apiKey = apiKeyRegex.find(html)?.groupValues?.getOrNull(1).orEmpty()
@@ -714,10 +733,10 @@ class WaaNetworkClient(
             throw classifyRpcError("GetLoggingContext", code, text)
         }
         val encoded = WaaProtocol.serializeLoggingContextExtension(text)
-        val acceptBody = WaaProtocol.buildTermsAcceptancePayload(text)
+        val pendingTerms = WaaProtocol.parsePendingTerms(text)
         return WaaLoggingContextResult(
             extensionHeader = Base64.getEncoder().encodeToString(encoded),
-            acceptTermsBody = acceptBody,
+            pendingTerms = pendingTerms,
         )
     }
 
@@ -728,8 +747,17 @@ class WaaNetworkClient(
         bodyJson: String,
         userAgent: String,
         cookieBridge: WaaCookieBridge,
+        loggingExtensionHeader: String? = null,
     ) {
-        val headers = buildRpcHeaders(acceptTermsUrl, authUser, apiKey, visitId, userAgent, cookieBridge)
+        val headers = buildRpcHeaders(
+            acceptTermsUrl,
+            authUser,
+            apiKey,
+            visitId,
+            userAgent,
+            cookieBridge,
+            loggingExtensionHeader = loggingExtensionHeader,
+        )
         val (code, respHeaders, body) = postRpc(acceptTermsUrl, bodyJson, headers, timeoutSeconds = 12)
         val setCookies = respHeaders.values("Set-Cookie")
         if (setCookies.isNotEmpty()) {
@@ -860,6 +888,7 @@ class WaaNetworkClient(
         visitId: String?,
         userAgent: String,
         cookieBridge: WaaCookieBridge,
+        loggingExtensionHeader: String? = null,
     ): Map<String, String> {
         val rawCookies = cookieBridge.cookiesFor(url)
         val parsed = CookieImport.parseHeader(rawCookies)
@@ -881,6 +910,7 @@ class WaaNetworkClient(
             put("referer", "${Playground.ORIGIN}/")
             put("user-agent", userAgent.ifBlank { BrowserUserAgent.FALLBACK })
             if (!visitId.isNullOrEmpty()) put("x-aistudio-visit-id", visitId)
+            if (!loggingExtensionHeader.isNullOrEmpty()) put("x-goog-ext-519733851-bin", loggingExtensionHeader)
         }
     }
 

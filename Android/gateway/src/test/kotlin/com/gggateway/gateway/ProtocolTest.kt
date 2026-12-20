@@ -1118,6 +1118,62 @@ class ProtocolTest {
         assertEquals("arr \uFFFD", currentArr.text)
     }
 
+    @Test fun openAIThoughtSignaturePassthroughPriorityAndResponseEmission() = runBlocking {
+        val spec = ModelSpec("pg-gemini-helium", CatalogModel("gemini-helium", thinkingLevels = emptyList()))
+        val signatures = ThoughtSignatures().apply {
+            put(spec.model.name, "call_client", "cached-client")
+            put(spec.model.name, "call_cached", "cached-only")
+        }
+        val request = parseJson("""
+          {
+            "model": "pg-gemini-helium",
+            "messages": [
+              {"role": "user", "content": "Run tools"},
+              {"role": "assistant", "content": null, "tool_calls": [
+                {"id": "call_client", "type": "function", "function": {"name": "a", "arguments": "{}"}, "extra_content": {"google": {"thought_signature": "client-sig"}}},
+                {"id": "call_cached", "type": "function", "function": {"name": "b", "arguments": "{}"}}
+              ]},
+              {"role": "tool", "tool_call_id": "call_client", "content": "ok"},
+              {"role": "tool", "tool_call_id": "call_cached", "content": "ok"},
+              {"role": "assistant", "content": null, "tool_calls": [
+                {"id": "call_fallback", "type": "function", "function": {"name": "c", "arguments": "{}"}}
+              ]},
+              {"role": "tool", "tool_call_id": "call_fallback", "content": "ok"}
+            ]
+          }
+        """) as JsonObject
+        val gemini = RequestConversion.gemini(ApiProtocol.OPENAI, request, spec, signatures)
+        assertEquals("client-sig", gemini["contents"].at(1)["parts"].at(0)["thoughtSignature"].text)
+        assertEquals("cached-only", gemini["contents"].at(1)["parts"].at(1)["thoughtSignature"].text)
+        assertEquals("context_engineering_is_the_way_to_go", gemini["contents"].at(3)["parts"].at(0)["thoughtSignature"].text)
+
+        val callPart = objectOf(
+            "functionCall" to objectOf("id" to value("call_out"), "name" to value("lookup"), "args" to objectOf("q" to value("hi"))),
+            "thoughtSignature" to value("upstream-sig"),
+        )
+        val chunk = GenerationChunk(parts = listOf(callPart), finish = "STOP")
+
+        val streamSignatures = ThoughtSignatures()
+        val streamConv = ResponseConversion(ApiProtocol.OPENAI, spec, stream = true, includeUsage = false, includeGrounding = false, capture = false, signatures = streamSignatures)
+        val streamEvents = mutableListOf<OutputEvent>()
+        streamConv.accept(chunk) { streamEvents.add(it) }
+        streamConv.finish { streamEvents.add(it) }
+        streamConv.commitSignatures()
+        val toolDelta = streamEvents.first { it.body["choices"].at(0)["delta"]["tool_calls"].items.isNotEmpty() }
+            .body["choices"].at(0)["delta"]["tool_calls"].at(0)
+        assertEquals("upstream-sig", toolDelta["extra_content"]["google"]["thought_signature"].text)
+        assertEquals("upstream-sig", streamSignatures.get(spec.model.name, "call_out"))
+
+        val syncSignatures = ThoughtSignatures()
+        val syncConv = ResponseConversion(ApiProtocol.OPENAI, spec, stream = false, includeUsage = false, includeGrounding = false, capture = false, signatures = syncSignatures)
+        syncConv.accept(chunk) {}
+        syncConv.finish {}
+        syncConv.commitSignatures()
+        val syncTool = assertNotNull(syncConv.clientResponse())["choices"].at(0)["message"]["tool_calls"].at(0)
+        assertEquals("upstream-sig", syncTool["extra_content"]["google"]["thought_signature"].text)
+        assertEquals("upstream-sig", syncSignatures.get(spec.model.name, "call_out"))
+    }
+
     private fun model(name: String, continuationLimit: Long? = null) = CatalogModel(name, outputLimit = 32_768, continuationLimit = continuationLimit)
 }
 

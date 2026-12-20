@@ -114,4 +114,92 @@ class GatewayPolicyTest {
         assertFalse(BrowserUserAgent.fromWebView(standard).contains("; wv"))
         assertFalse(BrowserUserAgent.fromWebView(standard).contains("Version/"))
     }
+
+    @Test fun benefitTierDistinguishesTrialAndPaidAndBlocksPaidOnlyModels() {
+        assertEquals(AccountTier.PRO_TRIAL, AccountTier.parseBenefitTier("[1,null,0]"))
+        assertEquals(AccountTier.PRO, AccountTier.parseBenefitTier("[1,null,1]"))
+        assertEquals(AccountTier.ULTRA_TRIAL, AccountTier.parseBenefitTier("[2,null,0]"))
+        assertEquals(AccountTier.ULTRA, AccountTier.parseBenefitTier("[2,null,1]"))
+        assertEquals(AccountTier.PRO, AccountTier.parseBenefitTier("[1]"))
+        assertEquals(AccountTier.ULTRA, AccountTier.parseBenefitTier("[2]"))
+        assertEquals("ProTrial", AccountTier.PRO_TRIAL.label)
+        assertEquals("UltraTrial", AccountTier.ULTRA_TRIAL.label)
+        assertEquals("TIER1", AccountTier.PRO_TRIAL.headerValue)
+        assertEquals("TIER2", AccountTier.ULTRA_TRIAL.headerValue)
+        assertEquals(AccountTier.PRO_TRIAL, AccountTier.PRO_TRIAL.mergingHeaderTier(AccountTier.PRO))
+        assertEquals(AccountTier.ULTRA_TRIAL, AccountTier.ULTRA_TRIAL.mergingHeaderTier(AccountTier.ULTRA))
+        assertEquals(AccountTier.ULTRA, AccountTier.PRO_TRIAL.mergingHeaderTier(AccountTier.ULTRA))
+
+        fun row(name: String, modes: List<Int>?, paidOnly: Boolean): String {
+            val cells = MutableList<String>(96) { "null" }
+            cells[0] = "\"models/$name\""
+            cells[3] = "\"$name\""
+            cells[7] = "[\"generateContent\"]"
+            cells[64] = "[1]"
+            if (modes != null) cells[82] = modes.joinToString(",", "[", "]")
+            if (paidOnly) cells[95] = "1"
+            return cells.joinToString(",", "[", "]")
+        }
+
+        val parsed = Catalog.parse("[[${row("gemini-4-neon", listOf(1, 3), true)},${row("gemini-3.1-pro-preview", listOf(1, 3), false)},${row("gemini-4-carbon", listOf(1, 4), true)},${row("gemini-4-hydrogen", null, false)}]]")
+        val byName = parsed.associateBy { it.name }
+        assertEquals(true, byName.getValue("gemini-4-neon").requiresPaidPlan)
+        assertTrue(byName.getValue("gemini-4-neon").effectiveRequiresPaidPlan)
+        assertEquals(false, byName.getValue("gemini-3.1-pro-preview").requiresPaidPlan)
+        assertFalse(byName.getValue("gemini-3.1-pro-preview").effectiveRequiresPaidPlan)
+        assertEquals(true, byName.getValue("gemini-4-carbon").requiresPaidPlan)
+        assertTrue(byName.getValue("gemini-4-carbon").effectiveRequiresPaidPlan)
+
+        // Legacy cached CatalogModel JSON without requiresPaidPlan falls back to built-in paid restriction,
+        // while explicit false from a fresh ListModels response overrides the fallback.
+        val legacyNeon = gatewayJson.decodeFromString<CatalogModel>("""{"name":"gemini-4-neon","minimumTier":"PRO"}""")
+        assertEquals(null, legacyNeon.requiresPaidPlan)
+        assertTrue(legacyNeon.effectiveRequiresPaidPlan)
+        assertFalse(legacyNeon.availableTo(AccountTier.PRO_TRIAL))
+
+        val liveUnlockedNeon = gatewayJson.decodeFromString<CatalogModel>("""{"name":"gemini-4-neon","minimumTier":"PRO","requiresPaidPlan":false}""")
+        assertEquals(false, liveUnlockedNeon.requiresPaidPlan)
+        assertFalse(liveUnlockedNeon.effectiveRequiresPaidPlan)
+        assertTrue(liveUnlockedNeon.availableTo(AccountTier.PRO_TRIAL))
+
+        assertFalse(byName.getValue("gemini-4-neon").availableTo(AccountTier.PRO_TRIAL))
+        assertFalse(byName.getValue("gemini-4-neon").availableTo(AccountTier.ULTRA_TRIAL))
+        assertTrue(byName.getValue("gemini-4-neon").availableTo(AccountTier.PRO))
+        assertTrue(byName.getValue("gemini-4-neon").availableTo(AccountTier.ULTRA))
+
+        assertTrue(byName.getValue("gemini-3.1-pro-preview").availableTo(AccountTier.PRO_TRIAL))
+        assertTrue(byName.getValue("gemini-3.1-pro-preview").availableTo(AccountTier.ULTRA_TRIAL))
+        assertFalse(byName.getValue("gemini-3.1-pro-preview").availableTo(AccountTier.FREE))
+
+        assertFalse(byName.getValue("gemini-4-carbon").availableTo(AccountTier.ULTRA_TRIAL))
+        assertTrue(byName.getValue("gemini-4-carbon").availableTo(AccountTier.ULTRA))
+        assertTrue(byName.getValue("gemini-4-hydrogen").availableTo(AccountTier.PRO_TRIAL))
+
+        val proTrialAcc = Account(id = "trial", label = "Trial", enabled = true, signedIn = true, tier = AccountTier.PRO_TRIAL, models = parsed)
+        val paidProAcc = Account(id = "paid", label = "Paid", enabled = true, signedIn = true, tier = AccountTier.PRO, models = parsed)
+        val merged = Catalog.merge(listOf(proTrialAcc, paidProAcc))
+        assertEquals(setOf("paid"), merged.entries.first { it.model.name == "gemini-4-neon" }.accountIds)
+        assertEquals(setOf("trial", "paid"), merged.entries.first { it.model.name == "gemini-3.1-pro-preview" }.accountIds)
+
+        val quota = ModelQuotaStore()
+        assertEquals(quota.cap("gemini-4-hydrogen", AccountTier.PRO), quota.cap("gemini-4-hydrogen", AccountTier.PRO_TRIAL))
+        assertEquals(quota.cap("gemini-4-hydrogen", AccountTier.ULTRA), quota.cap("gemini-4-hydrogen", AccountTier.ULTRA_TRIAL))
+        for (tier in listOf(AccountTier.FREE, AccountTier.PRO, AccountTier.PRO_TRIAL, AccountTier.ULTRA, AccountTier.ULTRA_TRIAL)) {
+            assertEquals(ModelQuotaStore.builtInCap("gemini-4-hydrogen", tier), ModelQuotaStore.builtInCap("gemini-helium", tier))
+        }
+        assertTrue(RequestConversion.requiresFunctionCallSignature(CatalogModel(name = "gemini-4-neon", thinkingLevels = emptyList())))
+        assertTrue(RequestConversion.requiresFunctionCallSignature(CatalogModel(name = "gemini-3-flash-preview", thinkingLevels = emptyList())))
+        assertTrue(RequestConversion.requiresFunctionCallSignature(CatalogModel(name = "gemini-helium", thinkingLevels = emptyList())))
+        assertTrue(RequestConversion.requiresFunctionCallSignature(CatalogModel(name = "gemini-helium", thinkingLevels = listOf("MINIMAL", "LOW", "MEDIUM", "HIGH", "XHIGH"))))
+        assertTrue(RequestConversion.requiresFunctionCallSignature(CatalogModel(name = "gemini-lithium", thinkingLevels = listOf("LOW", "HIGH"))))
+        assertFalse(RequestConversion.requiresFunctionCallSignature(CatalogModel(name = "gemini-lithium", thinkingLevels = emptyList())))
+        assertTrue(RequestConversion.requiresFunctionCallSignature(CatalogModel(name = "gemini-helium")))
+        assertFalse(RequestConversion.requiresFunctionCallSignature(CatalogModel(name = "gemini-2.5-pro", thinkingLevels = emptyList())))
+        assertFalse(RequestConversion.requiresFunctionCallSignature(CatalogModel(name = "gemini-2.5-pro", thinkingLevels = listOf("LOW"))))
+        assertFalse(RequestConversion.requiresFunctionCallSignature(CatalogModel(name = "gemini-omni-1.2-flash")))
+        assertFalse(RequestConversion.requiresFunctionCallSignature(CatalogModel(name = "gemma-4-31b-it", thinkingLevels = listOf("MINIMAL", "HIGH"))))
+        val neonStat = quota.accountStat(proTrialAcc, "gemini-4-neon", usage = null, period = QuotaPeriod.CURRENT, catalog = merged)
+        assertFalse(neonStat.isEligible)
+        assertEquals(0, neonStat.capRequests)
+    }
 }

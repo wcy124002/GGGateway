@@ -3,16 +3,32 @@ import Foundation
 enum AccountTier: String, Codable, CaseIterable, Sendable {
     case unknown
     case free
+    case proTrial
     case pro
+    case ultraTrial
     case ultra
 
     static let quotaTiers: [AccountTier] = [.free, .pro, .ultra]
+
+    var isTrial: Bool {
+        self == .proTrial || self == .ultraTrial
+    }
+
+    var quotaTier: AccountTier {
+        switch self {
+        case .pro, .proTrial: return .pro
+        case .ultra, .ultraTrial: return .ultra
+        case .free, .unknown: return .free
+        }
+    }
 
     var displayName: String {
         switch self {
         case .unknown: return "未知"
         case .free: return "Free"
+        case .proTrial: return "ProTrial"
         case .pro: return "Pro"
+        case .ultraTrial: return "UltraTrial"
         case .ultra: return "Ultra"
         }
     }
@@ -20,7 +36,9 @@ enum AccountTier: String, Codable, CaseIterable, Sendable {
     init(rawOrLegacy value: String) {
         switch value.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
         case "free", "plus": self = .free
+        case "protrial", "pro_trial", "pro-trial": self = .proTrial
         case "pro": self = .pro
+        case "ultratrial", "ultra_trial", "ultra-trial": self = .ultraTrial
         case "ultra": self = .ultra
         default: self = .unknown
         }
@@ -37,13 +55,19 @@ enum AccountTier: String, Codable, CaseIterable, Sendable {
         try container.encode(rawValue)
     }
 
-    init(tierCode: Int) {
+    init(tierCode: Int, isPaid: Bool = true) {
         switch tierCode {
         case 0, 3: self = .free
-        case 1: self = .pro
-        case 2: self = .ultra
+        case 1: self = isPaid ? .pro : .proTrial
+        case 2: self = isPaid ? .ultra : .ultraTrial
         default: self = .unknown
         }
+    }
+
+    func mergingHeaderTier(_ headerTier: AccountTier) -> AccountTier {
+        guard headerTier != .unknown else { return self }
+        if isTrial && quotaTier == headerTier.quotaTier { return self }
+        return headerTier
     }
 
     static func parseBenefitTierResponse(_ raw: String) -> AccountTier? {
@@ -61,7 +85,19 @@ enum AccountTier: String, Codable, CaseIterable, Sendable {
         guard let code = first.intValue else {
             return nil
         }
-        let tier = AccountTier(tierCode: code)
+        let isPaid: Bool
+        if arr.count > 2, !arr[2].isNull {
+            if let b = arr[2].boolValue {
+                isPaid = b
+            } else if let n = arr[2].intValue {
+                isPaid = n != 0
+            } else {
+                isPaid = true
+            }
+        } else {
+            isPaid = true
+        }
+        let tier = AccountTier(tierCode: code, isPaid: isPaid)
         return tier == .unknown ? nil : tier
     }
 
@@ -76,8 +112,8 @@ enum AccountTier: String, Codable, CaseIterable, Sendable {
 
     var headerValue: String? {
         switch self {
-        case .pro: return "TIER1"
-        case .ultra: return "TIER2"
+        case .pro, .proTrial: return "TIER1"
+        case .ultra, .ultraTrial: return "TIER2"
         case .free, .unknown: return nil
         }
     }
@@ -430,6 +466,57 @@ struct StoredSession: Codable, Equatable, Sendable {
         Self.sapisidValues(in: effectiveCookies())
     }
 
+    struct ResponseCookieUpdate: Equatable, Sendable {
+        let merged: [AuthCookieRecord]
+        let applied: [HTTPCookie]
+    }
+
+    private static let sapisidCookieNames: Set<String> = [
+        "SAPISID", "__Secure-1PAPISID", "__Secure-3PAPISID"
+    ]
+
+    static func isGoogleCookieDomain(_ domain: String) -> Bool {
+        var d = domain.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        while d.hasPrefix(".") { d.removeFirst() }
+        while d.hasSuffix(".") { d.removeLast() }
+        guard !d.isEmpty else { return false }
+        return d == "google.com" || d.hasSuffix(".google.com")
+            || d == "gstatic.com" || d.hasSuffix(".gstatic.com")
+            || d == "googleusercontent.com" || d.hasSuffix(".googleusercontent.com")
+    }
+
+    func hasUsableSAPISID(in candidateCookies: [AuthCookieRecord], now: Date = Date()) -> Bool {
+        var candidate = self
+        candidate.cookies = candidateCookies
+        return Self.sapisidValues(in: candidate.effectiveCookies(now: now)) != nil
+    }
+
+    func mergingResponseCookies(_ incoming: [HTTPCookie], now: Date = Date()) -> ResponseCookieUpdate? {
+        let googleCookies = incoming.filter { Self.isGoogleCookieDomain($0.domain) }
+        guard !googleCookies.isEmpty else { return nil }
+        let merged = WAAProtocol.mergeCookies(googleCookies, into: cookies, now: now)
+        if !hasUsableSAPISID(in: cookies, now: now) || hasUsableSAPISID(in: merged, now: now) {
+            return ResponseCookieUpdate(merged: merged, applied: googleCookies)
+        }
+        // Keep persisted session and WKHTTPCookieStore strictly consistent: drop only
+        // SAPISID-wiping entries while still applying sibling rotated cookies from the response.
+        let nonDestructive = googleCookies.filter { cookie in
+            !(Self.sapisidCookieNames.contains(cookie.name) && !AuthCookieRecord(httpCookie: cookie).isUsable(at: now))
+        }
+        guard !nonDestructive.isEmpty else { return nil }
+        let safeMerged = WAAProtocol.mergeCookies(nonDestructive, into: cookies, now: now)
+        guard hasUsableSAPISID(in: safeMerged, now: now) else { return nil }
+        return ResponseCookieUpdate(merged: safeMerged, applied: nonDestructive)
+    }
+
+    func acceptingSyncedCookies(_ records: [AuthCookieRecord], now: Date = Date()) -> [AuthCookieRecord]? {
+        guard !records.isEmpty, records != cookies else { return nil }
+        if hasUsableSAPISID(in: cookies, now: now) && !hasUsableSAPISID(in: records, now: now) {
+            return nil
+        }
+        return records
+    }
+
     static func sapisidValues(in cookies: [AuthCookieRecord]) -> (sapisid: String, sapisid1p: String, sapisid3p: String)? {
         let baseCookie = cookies.first { $0.name == "SAPISID" }?.value
         let firstParty = cookies.first { $0.name == "__Secure-1PAPISID" }?.value
@@ -497,8 +584,10 @@ struct AccountProfile: Identifiable, Codable, Equatable, Sendable {
         let tier = session.accountTier
         if tier == .unknown { return true }
         switch upstreamModel {
-        case "gemini-4-neon", "gemini-3.1-pro-preview":
+        case "gemini-4-neon":
             return tier == .pro || tier == .ultra
+        case "gemini-3.1-pro-preview":
+            return tier == .pro || tier == .proTrial || tier == .ultra || tier == .ultraTrial
         case "gemini-4-carbon":
             return tier == .ultra
         default:
@@ -560,15 +649,66 @@ extension AccountPoolState {
     }
 }
 
+struct ModelTierPolicy: Hashable, Sendable {
+    let minimumTier: AccountTier?
+    let requiresPaidPlan: Bool
+
+    func allows(tier: AccountTier) -> Bool {
+        guard tier != .unknown else { return true }
+        if requiresPaidPlan && tier.isTrial { return false }
+        guard let minimumTier else { return true }
+        switch minimumTier.quotaTier {
+        case .ultra:
+            return tier == .ultra || tier == .ultraTrial
+        case .pro:
+            return tier == .pro || tier == .proTrial || tier == .ultra || tier == .ultraTrial
+        default:
+            return true
+        }
+    }
+
+    var requiredDisplayLabel: String? {
+        guard let minimumTier else { return nil }
+        return requiresPaidPlan ? "需付费 \(minimumTier.displayName)" : "需 \(minimumTier.displayName)"
+    }
+}
+
 struct PlaygroundModelSpec: Identifiable, Hashable, Sendable {
     var id: String { displayModel }
     let displayModel: String
     let upstreamModel: String
     let thinkingLevel: String?
     var catalogAccountIDs: Set<UUID> = []
+    var minimumTier: AccountTier? = nil
+    var requiresPaidPlan: Bool = false
+    var accountPolicies: [UUID: ModelTierPolicy] = [:]
     var defaultOutputTokenLimit: Int64?
     var continuedOutputTokenLimit: Int64?
     var supportedThinkingLevels: [String]?
+
+    var defaultPolicy: ModelTierPolicy {
+        ModelTierPolicy(minimumTier: minimumTier, requiresPaidPlan: requiresPaidPlan)
+    }
+
+    func policy(for accountID: UUID) -> ModelTierPolicy {
+        accountPolicies[accountID] ?? defaultPolicy
+    }
+
+    func allows(_ account: AccountProfile) -> Bool {
+        policy(for: account.id).allows(tier: account.session.accountTier)
+    }
+
+    func allows(tier: AccountTier) -> Bool {
+        defaultPolicy.allows(tier: tier)
+    }
+
+    var requiredTierDisplayLabel: String? {
+        defaultPolicy.requiredDisplayLabel
+    }
+
+    func requiredTierDisplayLabel(for accountID: UUID) -> String? {
+        policy(for: accountID).requiredDisplayLabel ?? requiredTierDisplayLabel
+    }
 
     var effectiveThinkingLevels: [String] {
         let raw = supportedThinkingLevels ?? PlaygroundModelCatalog.fallbackThinkingLevels(for: upstreamModel)
@@ -618,7 +758,8 @@ enum PlaygroundModelCatalog {
         BaseSpec(displayModel: "pg-gemini-3.8-flash", upstreamModel: "gemini-3.8-flash", baseModelID: 3008),
         BaseSpec(displayModel: "pg-gemini-4-carbon", upstreamModel: "gemini-4-carbon", baseModelID: 3010),
         BaseSpec(displayModel: "pg-gemini-4-hydrogen", upstreamModel: "gemini-4-hydrogen", baseModelID: 3011),
-        BaseSpec(displayModel: "pg-gemini-4-neon", upstreamModel: "gemini-4-neon", baseModelID: 3012)
+        BaseSpec(displayModel: "pg-gemini-4-neon", upstreamModel: "gemini-4-neon", baseModelID: 3012),
+        BaseSpec(displayModel: "pg-gemini-helium", upstreamModel: "gemini-helium", baseModelID: 3013)
     ]
 
     static let thinkingSuffixes: [(suffix: String, level: String)] = [
@@ -644,6 +785,8 @@ enum PlaygroundModelCatalog {
     static func fallbackThinkingLevels(for upstreamModel: String) -> [String] {
         let lower = upstreamModel.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         switch lower {
+        case "gemini-helium":
+            return ["MINIMAL", "LOW", "MEDIUM", "HIGH", "XHIGH"]
         case "gemini-4-hydrogen", "gemini-4-neon":
             return ["LOW", "MEDIUM", "HIGH", "XHIGH"]
         case "gemini-3-flash-preview", "gemini-3.1-flash-lite", "gemini-3.5-flash-lite", "gemini-3.6-flash":
@@ -721,6 +864,21 @@ enum PlaygroundModelCatalog {
         })
     }
 
+    static func builtInMinimumTier(for upstreamModel: String) -> AccountTier? {
+        switch canonicalUpstreamModel(upstreamModel) {
+        case "gemini-4-neon", "gemini-3.1-pro-preview": return .pro
+        case "gemini-4-carbon": return .ultra
+        default: return nil
+        }
+    }
+
+    static func builtInRequiresPaidPlan(for upstreamModel: String) -> Bool {
+        switch canonicalUpstreamModel(upstreamModel) {
+        case "gemini-4-neon", "gemini-4-carbon": return true
+        default: return false
+        }
+    }
+
     static func resolve(_ rawName: String, catalogModels: [PlaygroundCatalogModel]) -> PlaygroundModelSpec? {
         guard let parsed = parseModelName(rawName),
               !isExcludedAlias(parsed.upstreamModel),
@@ -734,6 +892,8 @@ enum PlaygroundModelCatalog {
             displayModel: parsed.displayModel,
             upstreamModel: parsed.upstreamModel,
             thinkingLevel: parsed.thinkingLevel,
+            minimumTier: model.minimumTier,
+            requiresPaidPlan: model.requiresPaidPlan,
             defaultOutputTokenLimit: model.outputTokenLimit,
             continuedOutputTokenLimit: model.continuedOutputTokenLimit,
             supportedThinkingLevels: model.effectiveThinkingLevels
@@ -754,6 +914,9 @@ enum PlaygroundModelCatalog {
                 upstreamModel: parsed.upstreamModel,
                 thinkingLevel: parsed.thinkingLevel,
                 catalogAccountIDs: entry.requiredTier == nil ? entry.accountIDs : [],
+                minimumTier: entry.requiredTier ?? entry.model.minimumTier,
+                requiresPaidPlan: entry.model.requiresPaidPlan,
+                accountPolicies: entry.accountPolicies,
                 defaultOutputTokenLimit: entry.model.outputTokenLimit,
                 continuedOutputTokenLimit: entry.model.continuedOutputTokenLimit,
                 supportedThinkingLevels: entry.model.effectiveThinkingLevels
@@ -778,6 +941,8 @@ enum PlaygroundModelCatalog {
             displayModel: parsed.displayModel,
             upstreamModel: parsed.upstreamModel,
             thinkingLevel: parsed.thinkingLevel,
+            minimumTier: builtInMinimumTier(for: parsed.upstreamModel),
+            requiresPaidPlan: builtInRequiresPaidPlan(for: parsed.upstreamModel),
             defaultOutputTokenLimit: fallbackLimits?.defaultLimit,
             continuedOutputTokenLimit: fallbackLimits?.totalLimit,
             supportedThinkingLevels: fallbackThinkingLevels(for: parsed.upstreamModel)
@@ -787,7 +952,7 @@ enum PlaygroundModelCatalog {
     private static func fallbackContinuationLimits(for model: String) -> (defaultLimit: Int64, totalLimit: Int64)? {
         switch model {
         case "gemini-4-carbon": return (32_768, 1_048_576)
-        case "gemini-4-neon", "gemini-4-hydrogen": return (65_536, 1_048_576)
+        case "gemini-4-neon", "gemini-4-hydrogen", "gemini-helium": return (65_536, 1_048_576)
         default: return nil
         }
     }
@@ -796,8 +961,10 @@ enum PlaygroundModelCatalog {
         var out: [String] = []
         for spec in baseModels {
             switch spec.upstreamModel {
-            case "gemini-4-neon", "gemini-3.1-pro-preview":
+            case "gemini-4-neon":
                 if tier != .unknown && tier != .pro && tier != .ultra { continue }
+            case "gemini-3.1-pro-preview":
+                if tier != .unknown && tier != .pro && tier != .proTrial && tier != .ultra && tier != .ultraTrial { continue }
             case "gemini-4-carbon":
                 if tier != .unknown && tier != .ultra { continue }
             default:

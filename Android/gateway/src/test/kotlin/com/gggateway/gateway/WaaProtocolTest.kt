@@ -57,16 +57,31 @@ class WaaProtocolTest {
 
     @Test fun termsAcceptancePayloadGeneratedOnlyWhenNotAccepted() {
         val alreadyAccepted = """[0,"B",null,null,null,1,4,0,null,4,3,"JP",null,0,1]"""
+        assertNull(WaaProtocol.parsePendingTerms(alreadyAccepted))
         assertNull(WaaProtocol.buildTermsAcceptancePayload(alreadyAccepted))
 
         val needsOnboarding = """[0,"B",null,null,null,false,4,0,null,0,3,"JP",null,0,9]"""
-        val body = assertNotNull(WaaProtocol.buildTermsAcceptancePayload(needsOnboarding))
+        val pending = assertNotNull(WaaProtocol.parsePendingTerms(needsOnboarding))
+        assertEquals("accept_terms 4 9 0 5", pending.signingPlaintext)
+        assertEquals(WaaProtocol.sha256Hex("accept_terms 4 9 0 5"), pending.signingDigest)
+
+        val body = pending.payloadJson("!terms-proof")
         val parsed = parseJson(body)
         assertEquals("users/me", parsed[0].text)
         assertEquals(4, parsed[2].integer)
         assertEquals(1, parsed[5].integer)
         assertEquals(9, parsed[6].integer)
         assertEquals(5, parsed[8].integer)
+        assertEquals("!terms-proof", parsed[11].text)
+
+        val defaultDialog = """[0,"B",null,null,null,0,0,0,null,2]"""
+        val dialogPending = assertNotNull(WaaProtocol.parsePendingTerms(defaultDialog))
+        assertEquals("accept_terms 0 0 0 1", dialogPending.signingPlaintext)
+        val dialogParsed = parseJson(dialogPending.payloadJson("!dialog-proof"))
+        assertEquals(JsonNull, dialogParsed[2])
+        assertEquals(JsonNull, dialogParsed[6])
+        assertEquals(1, dialogParsed[8].integer)
+        assertEquals("!dialog-proof", dialogParsed[11].text)
     }
 
     @Test fun extractPageMetadataHandlesHtmlAndUrlAuthUserFallback() {
@@ -239,6 +254,36 @@ class WaaProtocolTest {
             responseBody = """{"error":{"message":"Invalid authentication credentials."}}"""
             assertFailsWith<WaaFailure.AuthRequired> {
                 client.createChallenge(0, null, "TestAgent", jar)
+            }
+
+            var capturedExtHeader: String? = null
+            var capturedVisitHeader: String? = null
+            statusCode = 200
+            responseBody = """[]"""
+            val acceptServer = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+            acceptServer.createContext("/AcceptTerms") { exchange ->
+                capturedExtHeader = exchange.requestHeaders.getFirst("x-goog-ext-519733851-bin")
+                capturedVisitHeader = exchange.requestHeaders.getFirst("x-aistudio-visit-id")
+                val bytes = "[]".toByteArray(Charsets.UTF_8)
+                exchange.sendResponseHeaders(200, bytes.size.toLong())
+                exchange.responseBody.use { it.write(bytes) }
+            }
+            acceptServer.start()
+            try {
+                val acceptClient = WaaNetworkClient(acceptTermsUrl = "http://127.0.0.1:${acceptServer.address.port}/AcceptTerms")
+                acceptClient.submitAcceptTerms(
+                    0,
+                    "test-key",
+                    "v1_terms",
+                    """["users/me",null,4,null,null,1,9,null,5,null,null,"!proof"]""",
+                    "TestAgent",
+                    jar,
+                    loggingExtensionHeader = "ext-header-val",
+                )
+                assertEquals("ext-header-val", capturedExtHeader)
+                assertEquals("v1_terms", capturedVisitHeader)
+            } finally {
+                acceptServer.stop(0)
             }
 
             statusCode = 500

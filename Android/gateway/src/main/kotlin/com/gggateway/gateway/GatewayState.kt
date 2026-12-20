@@ -34,22 +34,38 @@ internal object ApiProtocolSerializer : StoredEnumSerializer<ApiProtocol>("ApiPr
 
 @Serializable(with = AccountTierSerializer::class)
 enum class AccountTier(val label: String) {
-    UNKNOWN("未知"), FREE("Free"), PRO("Pro"), ULTRA("Ultra");
+    UNKNOWN("未知"), FREE("Free"), PRO_TRIAL("ProTrial"), PRO("Pro"), ULTRA_TRIAL("UltraTrial"), ULTRA("Ultra");
+
+    val isTrial: Boolean
+        get() = this == PRO_TRIAL || this == ULTRA_TRIAL
+
+    val quotaTier: AccountTier
+        get() = when (this) {
+            PRO, PRO_TRIAL -> PRO
+            ULTRA, ULTRA_TRIAL -> ULTRA
+            FREE, UNKNOWN -> FREE
+        }
 
     val headerValue: String?
         get() = when (this) {
-            PRO -> "TIER1"
-            ULTRA -> "TIER2"
+            PRO, PRO_TRIAL -> "TIER1"
+            ULTRA, ULTRA_TRIAL -> "TIER2"
             FREE, UNKNOWN -> null
         }
+
+    fun mergingHeaderTier(headerTier: AccountTier): AccountTier {
+        if (headerTier == UNKNOWN) return this
+        if (isTrial && quotaTier == headerTier.quotaTier) return this
+        return headerTier
+    }
 
     companion object {
         val quotaTiers: List<AccountTier> = listOf(FREE, PRO, ULTRA)
 
-        fun fromCode(code: Int?) = when (code) {
+        fun fromCode(code: Int?, isPaid: Boolean = true) = when (code) {
             0, 3 -> FREE
-            1 -> PRO
-            2 -> ULTRA
+            1 -> if (isPaid) PRO else PRO_TRIAL
+            2 -> if (isPaid) ULTRA else ULTRA_TRIAL
             else -> UNKNOWN
         }
 
@@ -57,7 +73,14 @@ enum class AccountTier(val label: String) {
             val root = runCatching { parseJson(raw) }.getOrNull() as? kotlinx.serialization.json.JsonArray ?: return UNKNOWN
             val first = root.firstOrNull()
             if (first == null || first is kotlinx.serialization.json.JsonNull) return FREE
-            return fromCode(first.integer)
+            val paidField = root.getOrNull(2)
+            val isPaid = when {
+                paidField == null || paidField is kotlinx.serialization.json.JsonNull -> true
+                paidField.boolean != null -> paidField.boolean!!
+                paidField.integer != null -> paidField.integer != 0
+                else -> true
+            }
+            return fromCode(first.integer, isPaid = isPaid)
         }
 
         fun fromHeader(header: String?) = when (header?.trim()?.uppercase(Locale.ROOT)) {
@@ -69,7 +92,9 @@ enum class AccountTier(val label: String) {
 
         fun fromRawOrLegacy(raw: String): AccountTier = when (raw.trim().lowercase(Locale.ROOT)) {
             "free", "plus", "tier0" -> FREE
+            "protrial", "pro_trial", "pro-trial" -> PRO_TRIAL
             "pro", "tier1" -> PRO
+            "ultratrial", "ultra_trial", "ultra-trial" -> ULTRA_TRIAL
             "ultra", "tier2" -> ULTRA
             else -> UNKNOWN
         }
@@ -79,7 +104,8 @@ enum class AccountTier(val label: String) {
 internal object AccountTierSerializer : StoredEnumSerializer<AccountTier>("AccountTier", AccountTier.entries, AccountTier.UNKNOWN) {
     override fun deserialize(decoder: kotlinx.serialization.encoding.Decoder): AccountTier {
         val raw = decoder.decodeString()
-        if (raw.equals("PLUS", ignoreCase = true) || raw.equals("TIER0", ignoreCase = true)) return AccountTier.FREE
+        val legacy = AccountTier.fromRawOrLegacy(raw)
+        if (legacy != AccountTier.UNKNOWN) return legacy
         return AccountTier.entries.firstOrNull { it.name.equals(raw, ignoreCase = true) } ?: AccountTier.UNKNOWN
     }
 }

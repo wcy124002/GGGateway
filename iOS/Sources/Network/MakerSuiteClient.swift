@@ -7,6 +7,7 @@ final class MakerSuiteClient: @unchecked Sendable {
         case serviceNotRunning
         case notSignedIn
         case accountsRequireVerification(message: String)
+        case tierRequired(tier: AccountTier, requiresPaidPlan: Bool)
         case regionPaused(message: String)
         case allCooldown(retryAfterSeconds: Int)
         case httpError(MakerSuiteHTTPError)
@@ -21,6 +22,11 @@ final class MakerSuiteClient: @unchecked Sendable {
                 return "此模型暂无可用账号，请检查账号登录状态。"
             case .accountsRequireVerification(let message):
                 return message
+            case .tierRequired(let tier, let requiresPaidPlan):
+                if requiresPaidPlan {
+                    return "此模型需要付费 \(tier.displayName) 账号（试用订阅不可用）。"
+                }
+                return "此模型需要 \(tier.displayName) 账号。"
             case .regionPaused(let message):
                 return "\(MakerSuiteClient.regionPauseNotice)\n\(message)"
             case .allCooldown(let seconds):
@@ -54,7 +60,7 @@ final class MakerSuiteClient: @unchecked Sendable {
             switch self {
             case .serviceNotRunning: return 503
             case .notSignedIn: return 503
-            case .accountsRequireVerification, .regionPaused: return 403
+            case .accountsRequireVerification, .tierRequired, .regionPaused: return 403
             case .allCooldown: return 429
             case .httpError(let failure):
                 return failure.kind == .invalidArgument ? 400 : failure.statusCode
@@ -505,7 +511,7 @@ final class MakerSuiteClient: @unchecked Sendable {
     }
 
     @MainActor @discardableResult
-    private func checkAccountAvailability(_ accountID: UUID, revision: UUID?, model: String) throws -> AccountProfile {
+    private func checkAccountAvailability(_ accountID: UUID, revision: UUID?, spec: PlaygroundModelSpec) throws -> AccountProfile {
         try Task.checkCancellation()
         guard pool.isNetworkingEnabled else { throw UpstreamError.serviceNotRunning }
         if let message = pool.regionPauseMessage {
@@ -517,10 +523,19 @@ final class MakerSuiteClient: @unchecked Sendable {
         guard profile.isEnabled, profile.hasUsableLogin else {
             throw CandidateUnavailable.ineligible(.notSignedIn)
         }
+        let accountPolicy = spec.policy(for: profile.id)
+        guard accountPolicy.allows(tier: profile.session.accountTier) else {
+            throw CandidateUnavailable.ineligible(
+                .tierRequired(
+                    tier: accountPolicy.minimumTier ?? spec.minimumTier ?? .pro,
+                    requiresPaidPlan: accountPolicy.requiresPaidPlan
+                )
+            )
+        }
         if let message = profile.verificationRequiredMessage {
             throw CandidateUnavailable.ineligible(.accountsRequireVerification(message: message))
         }
-        if let cooldown = profile.activeCooldown(for: model) {
+        if let cooldown = profile.activeCooldown(for: spec.upstreamModel) {
             let seconds = max(1, Int(ceil(cooldown.until.timeIntervalSinceNow)))
             throw CandidateUnavailable.ineligible(.allCooldown(retryAfterSeconds: seconds))
         }
@@ -555,12 +570,12 @@ final class MakerSuiteClient: @unchecked Sendable {
             if let message = pool.regionPauseMessage {
                 throw UpstreamError.regionPaused(message: message)
             }
-            let selection = pool.selectCandidates(for: spec.upstreamModel, catalogAccountIDs: spec.catalogAccountIDs) { account, reason in
+            let selection = pool.selectCandidates(for: spec) { account, reason in
                 trace.add(.skipped, "\(account) · \(reason)")
             }
             var firstValid = false
             if case .ready(let ordered) = selection, let first = ordered.first {
-                firstValid = (try? checkAccountAvailability(first.id, revision: first.modelCatalogRevision, model: spec.upstreamModel)) != nil
+                firstValid = (try? checkAccountAvailability(first.id, revision: first.modelCatalogRevision, spec: spec)) != nil
             }
             return (selection, firstValid)
         }
@@ -568,6 +583,8 @@ final class MakerSuiteClient: @unchecked Sendable {
         switch selection {
         case .noLoggedInAccounts:
             throw UpstreamError.notSignedIn
+        case .tierNotSatisfied(let requiredTier, let requiresPaidPlan):
+            throw UpstreamError.tierRequired(tier: requiredTier, requiresPaidPlan: requiresPaidPlan)
         case .allRequireVerification(let message):
             throw UpstreamError.accountsRequireVerification(message: message)
         case .allInCooldown(let seconds):
@@ -598,7 +615,7 @@ final class MakerSuiteClient: @unchecked Sendable {
 
                 do {
                     if !(index == 0 && attempt == 0 && !rebootstrapThisAttempt && firstAccountPrechecked) {
-                        try await checkAccountAvailability(account.id, revision: account.modelCatalogRevision, model: spec.upstreamModel)
+                        try await checkAccountAvailability(account.id, revision: account.modelCatalogRevision, spec: spec)
                     }
                     if !didSelectAccount {
                         didSelectAccount = true
@@ -611,7 +628,7 @@ final class MakerSuiteClient: @unchecked Sendable {
                         account: account,
                         requestID: requestID,
                         attempt: attempt,
-                        model: spec.upstreamModel,
+                        spec: spec,
                         wire: outputContinuation?.encodeRound(in: wire) ?? wire,
                         digest: digest,
                         promptSample: promptSample,
@@ -752,7 +769,7 @@ final class MakerSuiteClient: @unchecked Sendable {
         account: AccountProfile,
         requestID: String,
         attempt: Int,
-        model: String,
+        spec: PlaygroundModelSpec,
         wire originalWire: [JSONValue],
         digest: String,
         promptSample: String,
@@ -767,19 +784,20 @@ final class MakerSuiteClient: @unchecked Sendable {
         capturedUpstreamBytes: inout Bool,
         continuation: AsyncThrowingStream<GeminiDecodedChunk, Error>.Continuation
     ) async throws -> MakerSuiteOutputContinuation.Round {
+        let model = spec.upstreamModel
         let accountID = account.id
         let accountLabel = account.label
         let isContinuationRound = outputContinuation?.token != nil
         let proof: String
         let sessionSnapshot: StoredSession
         if let existingProof = signedProof, isContinuationRound, !forceRebootstrap {
-            sessionSnapshot = try await checkAccountAvailability(accountID, revision: account.modelCatalogRevision, model: model).session
+            sessionSnapshot = try await checkAccountAvailability(accountID, revision: account.modelCatalogRevision, spec: spec).session
             proof = existingProof
         } else {
             logger.debug("Session", "[\(requestID)] 为第 \(attempt) 次尝试签名，账号[\(accountLabel)]")
             let signingStarted = ContinuousClock.now
             let signed = try await signRequest(
-                callID: callID, accountID: accountID, accountRevision: account.modelCatalogRevision, model: model, digest: digest,
+                callID: callID, accountID: accountID, accountRevision: account.modelCatalogRevision, spec: spec, digest: digest,
                 promptSample: promptSample, requestID: requestID,
                 refreshSession: forceRebootstrap, previousRevision: signedRevision
             )
@@ -833,7 +851,7 @@ final class MakerSuiteClient: @unchecked Sendable {
             capture.setWireBody(JSONValue.array(redactedWire).encodedString())
         }
         let accountTier = account.session.accountTier
-        let byteStream = try await openRawStreamingRequest(request, for: accountID, revision: account.modelCatalogRevision, model: model, requestID: requestID) { statusCode, headerFields in
+        let byteStream = try await openRawStreamingRequest(request, for: accountID, revision: account.modelCatalogRevision, spec: spec, requestID: requestID) { statusCode, headerFields in
             if (200..<300).contains(statusCode), !isContinuationRound {
                 trace.recordUpstreamCallAccepted(
                     accountID: accountID,
@@ -909,26 +927,26 @@ final class MakerSuiteClient: @unchecked Sendable {
 
     @MainActor
     private func signRequest(
-        callID: UUID, accountID: UUID, accountRevision: UUID?, model: String, digest: String, promptSample: String, requestID: String,
+        callID: UUID, accountID: UUID, accountRevision: UUID?, spec: PlaygroundModelSpec, digest: String, promptSample: String, requestID: String,
         refreshSession: Bool, previousRevision: UUID?
     ) async throws -> (proof: String, session: StoredSession, revision: UUID?) {
-        try checkAccountAvailability(accountID, revision: accountRevision, model: model)
+        try checkAccountAvailability(accountID, revision: accountRevision, spec: spec)
         do {
             let signer = try await pool.acquireSigningPage(for: accountID)
             defer { pool.releaseSigningPage(signer) }
-            try checkAccountAvailability(accountID, revision: accountRevision, model: model)
+            try checkAccountAvailability(accountID, revision: accountRevision, spec: spec)
             return try await signer.signDigest(
                 digest, promptSample: promptSample, refreshSession: refreshSession, previousRevision: previousRevision, requestID: requestID
             )
         } catch AccountSignerInstance.SignerError.serviceNotRunning {
             // A credential edit disables one signer while the service remains available.
-            try checkAccountAvailability(accountID, revision: accountRevision, model: model)
+            try checkAccountAvailability(accountID, revision: accountRevision, spec: spec)
             throw UpstreamError.serviceNotRunning
         } catch AccountSignerInstance.SignerError.notLoggedIn {
-            try checkAccountAvailability(accountID, revision: accountRevision, model: model)
+            try checkAccountAvailability(accountID, revision: accountRevision, spec: spec)
             throw CandidateUnavailable.ineligible(.notSignedIn)
         } catch AccountSignerInstance.SignerError.authRequired(let message) {
-            try checkAccountAvailability(accountID, revision: accountRevision, model: model)
+            try checkAccountAvailability(accountID, revision: accountRevision, spec: spec)
             throw UpstreamError.httpError(MakerSuiteHTTPError(statusCode: 401, rawBody: message))
         } catch AccountSignerInstance.SignerError.verificationRequired(let message) {
             pool.markVerificationRequired(for: accountID, revision: accountRevision, message: message)
@@ -937,7 +955,7 @@ final class MakerSuiteClient: @unchecked Sendable {
             pauseForRegion(message, currentCallID: callID)
             throw UpstreamError.regionPaused(message: message)
         } catch is CancellationError {
-            try checkAccountAvailability(accountID, revision: accountRevision, model: model)
+            try checkAccountAvailability(accountID, revision: accountRevision, spec: spec)
             throw AccountSignerInstance.SignerError.bootstrapping("页面签名准备已中断。")
         }
     }
@@ -1087,11 +1105,11 @@ final class MakerSuiteClient: @unchecked Sendable {
         _ request: URLRequest,
         for accountID: UUID,
         revision: UUID?,
-        model: String,
+        spec: PlaygroundModelSpec,
         requestID: String,
         onResponseHeaders: @escaping @Sendable (Int, [String: String]) -> Void
     ) throws -> AsyncThrowingStream<Data, Error> {
-        try checkAccountAvailability(accountID, revision: revision, model: model)
+        try checkAccountAvailability(accountID, revision: revision, spec: spec)
         let entry = accountSession(for: accountID, revision: revision)
         let session = entry.session
         let multiplexer = entry.multiplexer

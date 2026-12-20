@@ -247,8 +247,10 @@ struct ModelCycleUsage: Equatable, Sendable {
 
     private static func tierRank(_ tier: AccountTier) -> Int {
         switch tier {
-        case .ultra: return 3
-        case .pro: return 2
+        case .ultra: return 5
+        case .ultraTrial: return 4
+        case .pro: return 3
+        case .proTrial: return 2
         case .free: return 1
         case .unknown: return 0
         }

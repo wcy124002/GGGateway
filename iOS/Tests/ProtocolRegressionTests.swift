@@ -30,6 +30,24 @@ final class ProtocolRegressionTests: XCTestCase {
         XCTAssertEqual(function?["functionCall"]?["args"]?["nested"]?["mime_type"], .string("text/plain"))
         XCTAssertEqual(function?["thoughtSignature"], .string(ThoughtSignatureCache.functionCallFallbackSignature))
         XCTAssertTrue(ThoughtSignatureCache.requiresFunctionCallSignature(upstreamModel: "gemini-4-future-preview"))
+        XCTAssertTrue(ThoughtSignatureCache.requiresFunctionCallSignature(upstreamModel: "gemini-4-neon", supportedThinkingLevels: []))
+        XCTAssertTrue(ThoughtSignatureCache.requiresFunctionCallSignature(upstreamModel: "gemini-3-flash-preview", supportedThinkingLevels: []))
+        XCTAssertTrue(ThoughtSignatureCache.requiresFunctionCallSignature(upstreamModel: "gemini-helium", supportedThinkingLevels: []))
+        XCTAssertTrue(ThoughtSignatureCache.requiresFunctionCallSignature(upstreamModel: "gemini-helium", supportedThinkingLevels: ["MINIMAL", "LOW", "MEDIUM", "HIGH", "XHIGH"]))
+        XCTAssertTrue(ThoughtSignatureCache.requiresFunctionCallSignature(upstreamModel: "gemini-lithium", supportedThinkingLevels: ["LOW", "HIGH"]))
+        XCTAssertFalse(ThoughtSignatureCache.requiresFunctionCallSignature(upstreamModel: "gemini-lithium", supportedThinkingLevels: []))
+        XCTAssertTrue(ThoughtSignatureCache.requiresFunctionCallSignature(upstreamModel: "gemini-helium"))
+        XCTAssertFalse(ThoughtSignatureCache.requiresFunctionCallSignature(upstreamModel: "gemini-2.5-pro", supportedThinkingLevels: []))
+        XCTAssertFalse(ThoughtSignatureCache.requiresFunctionCallSignature(upstreamModel: "gemini-2.5-pro", supportedThinkingLevels: ["LOW"]))
+        XCTAssertFalse(ThoughtSignatureCache.requiresFunctionCallSignature(upstreamModel: "gemini-omni-1.2-flash"))
+        XCTAssertFalse(ThoughtSignatureCache.requiresFunctionCallSignature(upstreamModel: "gemma-4-31b-it", supportedThinkingLevels: ["MINIMAL", "HIGH"]))
+
+        let heliumSpec = try XCTUnwrap(PlaygroundModelCatalog.resolve("pg-gemini-helium"))
+        let heliumResult = try APIConverters.prepareNativeGeminiRequest(request, spec: heliumSpec)
+        XCTAssertEqual(heliumResult["contents"]?[1]?["parts"]?[0]?["thoughtSignature"], .string(ThoughtSignatureCache.functionCallFallbackSignature))
+        for tier in [AccountTier.free, .pro, .proTrial, .ultra, .ultraTrial] {
+            XCTAssertEqual(ModelQuotaStore.builtInCap(for: "gemini-helium", tier: tier), ModelQuotaStore.builtInCap(for: "gemini-4-hydrogen", tier: tier))
+        }
         let toolResult = result["contents"]?[2]?["parts"]
         XCTAssertEqual(toolResult?[0]?["functionResponse"]?["response"]?["mime_type"], .string("text/plain"))
         XCTAssertEqual(toolResult?[1]?["inlineData"]?["mimeType"], .string("image/png"))
@@ -316,5 +334,50 @@ final class ProtocolRegressionTests: XCTestCase {
         ))
         let normalizedYT = try APIConverters.prepareNativeGeminiRequest(youtubeGemini, spec: spec)
         XCTAssertEqual(normalizedYT["contents"]?[0]?["parts"]?[1]?["fileData"]?["fileUri"]?.stringValue, "https://www.youtube.com/watch?v=dQw4w9WgXcQ")
+    }
+
+    func testOpenAIThoughtSignaturePassthroughPriorityAndResponseEmission() throws {
+        let spec = try XCTUnwrap(PlaygroundModelCatalog.resolve("pg-gemini-helium"))
+        let cache = ThoughtSignatureCache()
+        cache.set(upstreamModel: spec.upstreamModel, toolCallID: "call_client", signature: "cached-client")
+        cache.set(upstreamModel: spec.upstreamModel, toolCallID: "call_cached", signature: "cached-only")
+
+        let request = try JSONValue.parse("""
+            {
+              "model": "pg-gemini-helium",
+              "messages": [
+                {"role": "user", "content": "Run tools"},
+                {"role": "assistant", "content": null, "tool_calls": [
+                  {"id": "call_client", "type": "function", "function": {"name": "a", "arguments": "{}"}, "extra_content": {"google": {"thought_signature": "client-sig"}}},
+                  {"id": "call_cached", "type": "function", "function": {"name": "b", "arguments": "{}"}},
+                  {"type": "function", "function": {"name": "no_id", "arguments": "{}"}}
+                ]},
+                {"role": "tool", "tool_call_id": "call_client", "content": "ok"},
+                {"role": "tool", "tool_call_id": "call_cached", "content": "ok"},
+                {"role": "assistant", "content": null, "tool_calls": [
+                  {"id": "call_fallback", "type": "function", "function": {"name": "c", "arguments": "{}"}}
+                ]},
+                {"role": "tool", "tool_call_id": "call_fallback", "content": "ok"}
+              ]
+            }
+            """)
+        let gemini = try APIConverters.openAIToGeminiRequest(request, spec: spec, cache: cache)
+        XCTAssertEqual(gemini["contents"]?[1]?["parts"]?[0]?["thoughtSignature"], .string("client-sig"))
+        XCTAssertEqual(gemini["contents"]?[1]?["parts"]?[1]?["thoughtSignature"], .string("cached-only"))
+        XCTAssertNil(gemini["contents"]?[1]?["parts"]?[2]?["thoughtSignature"])
+        XCTAssertEqual(gemini["contents"]?[3]?["parts"]?[0]?["thoughtSignature"], .string(ThoughtSignatureCache.functionCallFallbackSignature))
+
+        let part = GeminiPartDecoded(thoughtSignature: "upstream-sig", functionCall: (id: "call_out", name: "lookup", args: .object(["q": .string("hi")])))
+        let streamCache = ThoughtSignatureCache()
+        let streamConverter = APIConverters.OpenAIStreamConverter(requestedModel: "pg-gemini-helium", upstreamModel: spec.upstreamModel, cache: streamCache)
+        let streamChunk = try XCTUnwrap(streamConverter.convert(GeminiDecodedChunk(parts: [part], hasCandidate: true)))
+        XCTAssertEqual(streamChunk["choices"]?[0]?["delta"]?["tool_calls"]?[0]?["extra_content"]?["google"]?["thought_signature"], JSONValue.string("upstream-sig"))
+        XCTAssertEqual(streamCache.get(upstreamModel: spec.upstreamModel, toolCallID: "call_out"), "upstream-sig")
+
+        let syncCache = ThoughtSignatureCache()
+        let merged = GeminiDecodedChunk(parts: [part], finishReason: "STOP", hasCandidate: true).toGeminiJSONValue()
+        let syncResp = APIConverters.openAINonStreamResponse(from: merged, requestedModel: "pg-gemini-helium", upstreamModel: spec.upstreamModel, cache: syncCache)
+        XCTAssertEqual(syncResp["choices"]?[0]?["message"]?["tool_calls"]?[0]?["extra_content"]?["google"]?["thought_signature"], JSONValue.string("upstream-sig"))
+        XCTAssertEqual(syncCache.get(upstreamModel: spec.upstreamModel, toolCallID: "call_out"), "upstream-sig")
     }
 }

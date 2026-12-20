@@ -85,9 +85,9 @@ enum AppTheme {
         switch tier {
         case .free:
             return thinking
-        case .pro:
+        case .pro, .proTrial:
             return dynamic(light: hex(0x2563EB), dark: hex(0x60A5FA))
-        case .ultra:
+        case .ultra, .ultraTrial:
             return dynamic(light: hex(0xDC2626), dark: hex(0xF87171))
         case .unknown:
             return textSecondary

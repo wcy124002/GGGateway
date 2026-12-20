@@ -41,16 +41,32 @@ final class WAAProtocolTests: XCTestCase {
 
     func testTermsAcceptancePayloadOnlyGeneratedWhenNotAccepted() throws {
         let alreadyAccepted = Data(#"[0,"B",null,null,null,1,4,0,null,4,3,"JP",null,0,1]"#.utf8)
+        XCTAssertNil(WAAProtocol.parsePendingTerms(from: alreadyAccepted))
         XCTAssertNil(WAAProtocol.buildTermsAcceptancePayload(from: alreadyAccepted))
 
         let needsOnboarding = Data(#"[0,"B",null,null,null,false,4,0,null,0,3,"JP",null,0,9]"#.utf8)
-        let body = try XCTUnwrap(WAAProtocol.buildTermsAcceptancePayload(from: needsOnboarding))
+        let pending = try XCTUnwrap(WAAProtocol.parsePendingTerms(from: needsOnboarding))
+        XCTAssertEqual(pending.signingPlaintext, "accept_terms 4 9 0 5")
+        XCTAssertEqual(pending.signingDigest, WAAProtocol.sha256Hex("accept_terms 4 9 0 5"))
+
+        let body = try XCTUnwrap(pending.payloadData(proof: "!terms-proof"))
         let parsed = try JSONValue.parse(body)
         XCTAssertEqual(parsed[0]?.stringValue, "users/me")
         XCTAssertEqual(parsed[2]?.intValue, 4)
         XCTAssertEqual(parsed[5]?.intValue, 1)
         XCTAssertEqual(parsed[6]?.intValue, 9)
         XCTAssertEqual(parsed[8]?.intValue, 5)
+        XCTAssertEqual(parsed[11]?.stringValue, "!terms-proof")
+
+        let defaultDialog = Data(#"[0,"B",null,null,null,0,0,0,null,2]"#.utf8)
+        let dialogPending = try XCTUnwrap(WAAProtocol.parsePendingTerms(from: defaultDialog))
+        XCTAssertEqual(dialogPending.signingPlaintext, "accept_terms 0 0 0 1")
+        let dialogBody = try XCTUnwrap(dialogPending.payloadData(proof: "!dialog-proof"))
+        let dialogParsed = try JSONValue.parse(dialogBody)
+        XCTAssertEqual(dialogParsed[2], .null)
+        XCTAssertEqual(dialogParsed[6], .null)
+        XCTAssertEqual(dialogParsed[8]?.intValue, 1)
+        XCTAssertEqual(dialogParsed[11]?.stringValue, "!dialog-proof")
     }
 
     func testExtractPageMetadataAndScriptDigest() {
@@ -279,5 +295,149 @@ final class WAAProtocolTests: XCTestCase {
             for: challenge, session: StoredSession(), userAgent: "TestAgent"
         )
         XCTAssertEqual(loaded, jsSource)
+    }
+
+    func testMergingResponseCookiesPreservesSAPISIDAndUpdatesRotatedCookies() throws {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let future = now.addingTimeInterval(3600)
+        var session = StoredSession()
+        session.cookies = [
+            AuthCookieRecord(name: "SAPISID", value: "sapisid-val", domain: ".google.com", path: "/", expiresAt: future.timeIntervalSince1970),
+            AuthCookieRecord(name: "SID", value: "sid-val", domain: ".google.com", path: "/", expiresAt: future.timeIntervalSince1970),
+            AuthCookieRecord(name: "__Secure-1PSIDCC", value: "old-sidcc", domain: ".google.com", path: "/", expiresAt: future.timeIntervalSince1970)
+        ]
+
+        let rpcURL = try XCTUnwrap(URL(string: "https://alkalimakersuite-pa.clients6.google.com/$rpc/google.internal.alkali.applications.makersuite.v1.MakerSuiteService/GetAiStudioBenefitTier"))
+        let incoming = HTTPCookie.cookies(
+            withResponseHeaderFields: [
+                "Set-Cookie": "__Secure-1PSIDCC=new-sidcc; Domain=.google.com; Path=/; Secure, NID=nid-123; Domain=.google.com; Path=/; Secure, OTHER=ignored; Domain=.example.com; Path=/"
+            ],
+            for: rpcURL
+        )
+
+        let update = try XCTUnwrap(session.mergingResponseCookies(incoming, now: now))
+        XCTAssertEqual(update.merged.first(where: { $0.name == "SAPISID" })?.value, "sapisid-val")
+        XCTAssertEqual(update.merged.first(where: { $0.name == "SID" })?.value, "sid-val")
+        XCTAssertEqual(update.merged.first(where: { $0.name == "__Secure-1PSIDCC" })?.value, "new-sidcc")
+        XCTAssertEqual(update.merged.first(where: { $0.name == "NID" })?.value, "nid-123")
+        XCTAssertNil(update.merged.first(where: { $0.name == "OTHER" }))
+        XCTAssertEqual(Set(update.applied.map(\.name)), ["__Secure-1PSIDCC", "NID"])
+
+        // Pure SAPISID-wiping batch returns nil so neither persisted session nor WKHTTPCookieStore is mutated.
+        let expiringSAPISID = HTTPCookie.cookies(
+            withResponseHeaderFields: [
+                "Set-Cookie": "SAPISID=deleted; Domain=.google.com; Path=/; Expires=Thu, 01 Jan 1970 00:00:00 GMT"
+            ],
+            for: rpcURL
+        )
+        XCTAssertEqual(expiringSAPISID.count, 1)
+        XCTAssertNil(session.mergingResponseCookies(expiringSAPISID, now: now))
+
+        // Mixed batch containing a SAPISID deletion + a valid rotated cookie preserves SAPISID AND keeps
+        // merged + applied strictly consistent so sibling cookies still rotate without split-brain.
+        let mixedDestructive = HTTPCookie.cookies(
+            withResponseHeaderFields: [
+                "Set-Cookie": "SAPISID=deleted; Domain=.google.com; Path=/; Expires=Thu, 01 Jan 1970 00:00:00 GMT, __Secure-1PSIDCC=rotated-again; Domain=.google.com; Path=/; Secure"
+            ],
+            for: rpcURL
+        )
+        let safeUpdate = try XCTUnwrap(session.mergingResponseCookies(mixedDestructive, now: now))
+        XCTAssertEqual(safeUpdate.merged.first(where: { $0.name == "SAPISID" })?.value, "sapisid-val")
+        XCTAssertEqual(safeUpdate.merged.first(where: { $0.name == "__Secure-1PSIDCC" })?.value, "rotated-again")
+        XCTAssertEqual(safeUpdate.applied.map(\.name), ["__Secure-1PSIDCC"])
+    }
+
+    func testMergeCookiesNormalizesLeadingDotAndPreservesSubdomainScope() throws {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let farFuture = now.addingTimeInterval(86_400 * 30)
+        let nearerFuture = now.addingTimeInterval(3600)
+        var session = StoredSession()
+        session.cookies = [
+            AuthCookieRecord(name: "SAPISID", value: "sapisid-val", domain: ".google.com", path: "/", expiresAt: farFuture.timeIntervalSince1970),
+            // Manually imported without leading dot and with a later expiry.
+            AuthCookieRecord(name: "SIDCC", value: "old-imported", domain: "google.com", path: "/", expiresAt: farFuture.timeIntervalSince1970),
+            AuthCookieRecord(name: "HOST_ONLY", value: "ai-studio-val", domain: "aistudio.google.com", path: "/", expiresAt: farFuture.timeIntervalSince1970)
+        ]
+
+        let rpcURL = try XCTUnwrap(URL(string: "https://alkalimakersuite-pa.clients6.google.com/$rpc/test"))
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = TimeZone(secondsFromGMT: 0)
+        formatter.dateFormat = "EEE, dd MMM yyyy HH:mm:ss 'GMT'"
+        let nearerExpiresHeader = formatter.string(from: nearerFuture)
+        let incoming = HTTPCookie.cookies(
+            withResponseHeaderFields: [
+                "Set-Cookie": "SIDCC=fresh-rotated; Domain=.google.com; Path=/; Expires=\(nearerExpiresHeader); Secure, HOST_ONLY=root-val; Domain=.google.com; Path=/; Expires=\(nearerExpiresHeader); Secure"
+            ],
+            for: rpcURL
+        )
+        let update = try XCTUnwrap(session.mergingResponseCookies(incoming, now: now))
+        session.cookies = update.merged
+
+        // Leading-dot .google.com must replace google.com so effectiveCookies() returns the fresh value.
+        let sidccRecords = session.cookies.filter { $0.name == "SIDCC" }
+        XCTAssertEqual(sidccRecords.count, 1)
+        XCTAssertEqual(sidccRecords.first?.value, "fresh-rotated")
+        XCTAssertEqual(session.effectiveCookies(now: now).first(where: { $0.name == "SIDCC" })?.value, "fresh-rotated")
+
+        // Distinct subdomain (aistudio.google.com) vs parent domain (.google.com) must remain separate.
+        let hostOnlyRecords = session.cookies.filter { $0.name == "HOST_ONLY" }
+        XCTAssertEqual(hostOnlyRecords.count, 2)
+        XCTAssertEqual(
+            session.effectiveCookies(forHost: "aistudio.google.com", now: now).first(where: { $0.name == "HOST_ONLY" })?.value,
+            "ai-studio-val"
+        )
+        XCTAssertEqual(
+            session.effectiveCookies(forHost: "alkalimakersuite-pa.clients6.google.com", now: now).first(where: { $0.name == "HOST_ONLY" })?.value,
+            "root-val"
+        )
+
+        // Deleting then re-setting the same cookie in a single batch must not duplicate entries in order.
+        let deleteThenReset = HTTPCookie.cookies(
+            withResponseHeaderFields: [
+                "Set-Cookie": "SIDCC=deleted; Domain=.google.com; Path=/; Expires=Thu, 01 Jan 1970 00:00:00 GMT, SIDCC=recreated; Domain=.google.com; Path=/; Expires=\(nearerExpiresHeader); Secure"
+            ],
+            for: rpcURL
+        )
+        let mergedAfterReset = WAAProtocol.mergeCookies(deleteThenReset, into: session.cookies, now: now)
+        let resetSIDCC = mergedAfterReset.filter { $0.name == "SIDCC" }
+        XCTAssertEqual(resetSIDCC.count, 1)
+        XCTAssertEqual(resetSIDCC.first?.value, "recreated")
+    }
+
+    func testIsGoogleCookieDomainRejectsLookalikeAndSuffixDomains() {
+        XCTAssertTrue(StoredSession.isGoogleCookieDomain("google.com"))
+        XCTAssertTrue(StoredSession.isGoogleCookieDomain(".google.com"))
+        XCTAssertTrue(StoredSession.isGoogleCookieDomain("aistudio.google.com"))
+        XCTAssertTrue(StoredSession.isGoogleCookieDomain(".gstatic.com"))
+        XCTAssertTrue(StoredSession.isGoogleCookieDomain("lh3.googleusercontent.com"))
+
+        XCTAssertFalse(StoredSession.isGoogleCookieDomain("notgoogle.com"))
+        XCTAssertFalse(StoredSession.isGoogleCookieDomain("google.com.example.org"))
+        XCTAssertFalse(StoredSession.isGoogleCookieDomain("evilgstatic.com"))
+        XCTAssertFalse(StoredSession.isGoogleCookieDomain(""))
+    }
+
+    func testAcceptingSyncedCookiesRejectsSAPISIDLessWebKitSnapshot() {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let future = now.addingTimeInterval(3600)
+        var session = StoredSession()
+        session.cookies = [
+            AuthCookieRecord(name: "SAPISID", value: "sapisid-val", domain: ".google.com", path: "/", expiresAt: future.timeIntervalSince1970),
+            AuthCookieRecord(name: "SID", value: "sid-val", domain: ".google.com", path: "/", expiresAt: future.timeIntervalSince1970)
+        ]
+
+        let partialWithoutSAPISID = [
+            AuthCookieRecord(name: "__Secure-1PSIDCC", value: "only-sidcc", domain: ".google.com", path: "/", expiresAt: future.timeIntervalSince1970),
+            AuthCookieRecord(name: "NID", value: "only-nid", domain: ".google.com", path: "/", expiresAt: future.timeIntervalSince1970)
+        ]
+        XCTAssertNil(session.acceptingSyncedCookies(partialWithoutSAPISID, now: now))
+
+        let validRotated = [
+            AuthCookieRecord(name: "SAPISID", value: "sapisid-val", domain: ".google.com", path: "/", expiresAt: future.timeIntervalSince1970),
+            AuthCookieRecord(name: "SID", value: "sid-val", domain: ".google.com", path: "/", expiresAt: future.timeIntervalSince1970),
+            AuthCookieRecord(name: "__Secure-1PSIDCC", value: "rotated", domain: ".google.com", path: "/", expiresAt: future.timeIntervalSince1970)
+        ]
+        XCTAssertEqual(session.acceptingSyncedCookies(validRotated, now: now), validRotated)
     }
 }

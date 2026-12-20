@@ -419,19 +419,30 @@ final class LocalHTTPServer: ObservableObject {
         PlaygroundModelCatalog.listDisplayModels(for: .unknown).compactMap { name in
             PlaygroundModelCatalog.resolve(name).map { spec in
                 let modes: Set<Int>
+                let requiresPaidPlan: Bool
                 if accounts.isEmpty {
                     modes = []
+                    requiresPaidPlan = false
                 } else {
                     switch spec.upstreamModel {
-                    case "gemini-4-neon", "gemini-3.1-pro-preview": modes = [3]
-                    case "gemini-4-carbon": modes = [4]
-                    default: modes = []
+                    case "gemini-4-neon":
+                        modes = [3]
+                        requiresPaidPlan = true
+                    case "gemini-3.1-pro-preview":
+                        modes = [3]
+                        requiresPaidPlan = false
+                    case "gemini-4-carbon":
+                        modes = [4]
+                        requiresPaidPlan = true
+                    default:
+                        modes = []
+                        requiresPaidPlan = false
                     }
                 }
                 let model = PlaygroundCatalogModel(
                     upstreamModel: spec.upstreamModel, displayName: name,
                     outputTokenLimit: spec.defaultOutputTokenLimit, continuedOutputTokenLimit: spec.continuedOutputTokenLimit,
-                    accessModes: modes, thinkingLevels: spec.supportedThinkingLevels
+                    accessModes: modes, thinkingLevels: spec.supportedThinkingLevels, requiresPaidPlan: requiresPaidPlan
                 )
                 var entry = PlaygroundCatalogEntry(model: model)
                 for account in accounts {

@@ -186,7 +186,8 @@ data class SessionMaterial(
                 remove("x-aistudio-g1-tier")
             } else {
                 when (accountTier) {
-                    AccountTier.PRO, AccountTier.ULTRA -> put("x-aistudio-g1-tier", requireNotNull(accountTier.headerValue))
+                    AccountTier.PRO, AccountTier.PRO_TRIAL, AccountTier.ULTRA, AccountTier.ULTRA_TRIAL ->
+                        put("x-aistudio-g1-tier", requireNotNull(accountTier.headerValue))
                     AccountTier.FREE -> remove("x-aistudio-g1-tier")
                     AccountTier.UNKNOWN -> {
                         val capturedTier = AccountTier.fromHeader(get("x-aistudio-g1-tier")).headerValue

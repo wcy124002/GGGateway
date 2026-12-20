@@ -288,6 +288,7 @@ class PlaygroundClient(
                 ?: if (!catalogEntry.acceptsRequest(account, catalog.usesDefaults)) "不支持 $model" else null
         }
         for (acc in snapshotAccounts) {
+            if (!acc.enabled || (!acc.signedIn && !acc.loginRequired)) continue
             skipReason(acc, now)?.let { trace.skipped(acc.label, it) }
         }
         val candidates = state.candidates(catalog, model, now = now, excluding = { it in unsupported || signer.isEditing(it) })
@@ -368,7 +369,7 @@ class PlaygroundClient(
                                 acceptCookies(account, "GenerateContent", response)
                                 val tier = AccountTier.fromHeader(response.header("x-google-ai-studio-user-tier"))
                                 if (tier != AccountTier.UNKNOWN) state.updateAccount(account.id, account.revision) {
-                                    if (it.enabled && !signer.isEditing(account.id)) it.copy(tier = tier) else it
+                                    if (it.enabled && !signer.isEditing(account.id)) it.copy(tier = it.tier.mergingHeaderTier(tier)) else it
                                 }
                                 val stream = response.body?.byteStream() ?: throw GatewayFailure(502, "上游响应为空。")
                                 // Drain the round before deciding whether a later frame supplied a continuation checkpoint.
@@ -524,7 +525,12 @@ class PlaygroundClient(
         if (retryAt != null) return accountCooldownFailure(ceil((retryAt - System.currentTimeMillis()) / 1000.0).toLong())
         val required = entry?.model?.minimumTier.takeIf { relevant.isEmpty() && accounts.isNotEmpty() }
         if (required == AccountTier.UNKNOWN) return GatewayFailure(403, "暂时无法识别此模型的账号等级要求。")
-        if (required != null) return GatewayFailure(403, "此模型需要 ${required.label} 账号。")
+        if (required != null) {
+            if (entry?.model?.effectiveRequiresPaidPlan == true) {
+                return GatewayFailure(403, "此模型需要付费 ${required.label} 账号（试用订阅不可用）。")
+            }
+            return GatewayFailure(403, "此模型需要 ${required.label} 账号。")
+        }
         val verification = usable.firstNotNullOfOrNull { it.verification }
         if (verification != null) return GatewayFailure(403, verification)
         if (usable.any { it.loginRequired }) return GatewayFailure(503, "账号登录已失效，请重新登录 Google 账号。")

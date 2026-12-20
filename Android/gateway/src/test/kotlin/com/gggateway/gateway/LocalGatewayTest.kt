@@ -1470,10 +1470,17 @@ class LocalGatewayTest {
 
     @Test fun invocationTimelineRecordsReceivedResolvedSkippedAttemptFailedCooldownAndSwitchEvents() = runBlocking {
         val disabled = Account(label = "disabled-acc", signedIn = true, enabled = false)
+        val unsigned = Account(label = "unsigned-acc", signedIn = false, enabled = true)
+        val cooled = Account(
+            label = "cooled-acc",
+            signedIn = true,
+            enabled = true,
+            cooldowns = mapOf("gemini-4-neon" to Cooldown(System.currentTimeMillis() + 600_000L, "Quota")),
+        )
         val limited = Account(label = "limited", signedIn = true)
         val healthy = Account(label = "healthy", signedIn = true)
         fixture(
-            listOf(disabled, limited, healthy),
+            listOf(disabled, unsigned, cooled, limited, healthy),
             generationReply = { cookie ->
                 if (cookie.contains("limited")) {
                     429 to """{"error":{"message":"Quota exceeded"}}"""
@@ -1493,7 +1500,9 @@ class LocalGatewayTest {
             assertEquals("收到请求", titles.first())
             assertEquals("POST /v1/chat/completions", detail.events.first().detail)
             assertTrue(detail.events.any { it.title == "解析模型" && it.detail == "pg-gemini-4-neon → gemini-4-neon" })
-            assertTrue(detail.events.any { it.title == "跳过账号" && it.detail == "disabled-acc · 已停用" })
+            assertFalse(detail.events.any { it.detail.contains("disabled-acc") })
+            assertFalse(detail.events.any { it.detail.contains("unsigned-acc") })
+            assertTrue(detail.events.any { it.title == "跳过账号" && it.detail.startsWith("cooled-acc · gemini-4-neon 冷却至 ") })
             assertTrue(detail.events.any { it.title == "选中账号" && it.detail.contains("limited") })
             assertTrue(detail.events.any { it.title == "上游尝试失败" && it.detail.startsWith("limited · ") })
             assertTrue(detail.events.any { it.title == "模型冷却" && it.detail.contains("limited · gemini-4-neon · ") && it.detail.endsWith("恢复") })
@@ -1559,9 +1568,12 @@ class LocalGatewayTest {
         assertFalse(isLoopbackIpAddress("fe80::1"))
         assertFalse(isLoopbackIpAddress("localhost"))
 
-        // 2. When 150 disabled accounts are skipped before a healthy account, the 128-event cap
+        // 2. When 150 enabled cooled accounts are skipped before a healthy account, the 128-event cap
         // must still retain the timeline head ("收到请求", "解析模型") and the tail ("选中账号", "请求完成").
-        val skipped = (1..150).map { idx -> Account(label = "disabled-$idx", signedIn = true, enabled = false) }
+        val coolUntil = System.currentTimeMillis() + 600_000L
+        val skipped = (1..150).map { idx ->
+            Account(label = "cooled-$idx", signedIn = true, enabled = true, cooldowns = mapOf("gemini-4-neon" to Cooldown(coolUntil, "Quota")))
+        }
         val healthy = Account(label = "healthy-tail", signedIn = true)
         fixture(skipped + healthy) { service ->
             assertEquals(200, service.request("/v1/chat/completions", chat).statusCode())

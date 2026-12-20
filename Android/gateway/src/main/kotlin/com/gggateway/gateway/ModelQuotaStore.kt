@@ -132,8 +132,10 @@ data class ModelCycleUsage(
 
     companion object {
         private fun tierRank(tier: AccountTier): Int = when (tier) {
-            AccountTier.ULTRA -> 3
-            AccountTier.PRO -> 2
+            AccountTier.ULTRA -> 5
+            AccountTier.ULTRA_TRIAL -> 4
+            AccountTier.PRO -> 3
+            AccountTier.PRO_TRIAL -> 2
             AccountTier.FREE -> 1
             AccountTier.UNKNOWN -> 0
         }
@@ -1008,8 +1010,7 @@ class ModelQuotaStore(private val file: File? = null) {
     }
 
     companion object {
-        fun normalizeTier(tier: AccountTier): AccountTier =
-            if (tier == AccountTier.PRO || tier == AccountTier.ULTRA) tier else AccountTier.FREE
+        fun normalizeTier(tier: AccountTier): AccountTier = tier.quotaTier
 
         fun builtInCap(upstreamModel: String, tier: AccountTier): ModelQuotaCap {
             val m = Catalog.canonicalUpstreamModel(upstreamModel).lowercase(Locale.ROOT)
@@ -1020,8 +1021,8 @@ class ModelQuotaStore(private val file: File? = null) {
                 ultra: Pair<Int, Long>,
             ): ModelQuotaCap {
                 val chosen = when (effective) {
-                    AccountTier.ULTRA -> ultra
-                    AccountTier.PRO -> pro
+                    AccountTier.ULTRA, AccountTier.ULTRA_TRIAL -> ultra
+                    AccountTier.PRO, AccountTier.PRO_TRIAL -> pro
                     AccountTier.FREE, AccountTier.UNKNOWN -> free
                 }
                 return ModelQuotaCap(chosen.first, chosen.second)
@@ -1032,7 +1033,7 @@ class ModelQuotaStore(private val file: File? = null) {
                     return pick(0 to 0L, 50 to 15_000_000L, 100 to 15_000_000L)
                 "gemini-4-carbon" ->
                     return pick(0 to 0L, 0 to 0L, 150 to 20_000_000L)
-                "gemini-4-hydrogen" ->
+                "gemini-4-hydrogen", "gemini-helium" ->
                     return pick(50 to 10_000_000L, 100 to 25_000_000L, 150 to 35_000_000L)
                 "gemini-3.1-pro-preview" ->
                     return pick(0 to 0L, 50 to 13_000_000L, 100 to 16_000_000L)

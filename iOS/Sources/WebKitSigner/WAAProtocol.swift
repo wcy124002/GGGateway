@@ -30,9 +30,32 @@ struct WAAPageMetadata: Equatable, Sendable {
     let cookieBatches: [WAACookieBatch]
 }
 
+struct WAAPendingTermsAcceptance: Equatable, Sendable {
+    let primaryVersion: Int64
+    let secondaryVersion: Int64?
+    let surface: Int64
+
+    var signingPlaintext: String {
+        "accept_terms \(primaryVersion) \(secondaryVersion ?? 0) 0 \(surface)"
+    }
+
+    var signingDigest: String {
+        WAAProtocol.sha256Hex(signingPlaintext)
+    }
+
+    func payloadData(proof: String? = nil) -> Data? {
+        WAAProtocol.encodeTermsAcceptancePayload(
+            primaryVersion: primaryVersion,
+            secondaryVersion: secondaryVersion,
+            surface: surface,
+            proof: proof
+        )
+    }
+}
+
 struct WAALoggingContextResult: Sendable {
     let extensionHeader: String
-    let acceptTermsBody: Data?
+    let pendingTerms: WAAPendingTermsAcceptance?
     let responseHeaders: [String: String]
 }
 
@@ -82,10 +105,15 @@ enum WAAProtocol {
     private static let termsAcceptedSlot = 5
     private static let termsSecondaryVersionSlot = 6
     private static let termsSurfaceSlot = 8
+    private static let termsProofSlot = 11
 
     static func makeVisitToken() -> String {
         let raw = Data(UUID().uuidString.lowercased().utf8)
         return "v1_\(raw.base64EncodedString())"
+    }
+
+    static func sha256Hex(_ text: String) -> String {
+        SHA256.hash(data: Data(text.utf8)).map { String(format: "%02x", $0) }.joined()
     }
 
     static func sha256Base64URL(_ data: Data) -> String {
@@ -231,14 +259,7 @@ enum WAAProtocol {
         return out
     }
 
-    private struct LoggingContextTermsState {
-        let accepted: Bool
-        let primaryVersion: Int64
-        let secondaryVersion: Int64?
-        let onboardingCode: Int64?
-    }
-
-    private static func parseTermsState(from raw: Data) -> LoggingContextTermsState? {
+    static func parsePendingTerms(from raw: Data) -> WAAPendingTermsAcceptance? {
         guard let parsed = try? JSONValue.parse(stripXSSIPrefix(raw)),
               let fields = parsed.arrayValue,
               fields.count > 6, !fields[5].isNull, !fields[6].isNull else {
@@ -252,28 +273,39 @@ enum WAAProtocol {
         } else {
             return nil
         }
-        let primaryVersion = fields[6].int64Value ?? 0
-        let secondaryVersion = fields.count > 14 ? fields[14].int64Value.flatMap { $0 != 0 ? $0 : nil } : nil
+        guard !accepted, let primaryVersion = fields[6].int64Value, primaryVersion >= 0 else {
+            return nil
+        }
+        let secondaryVersion = fields.count > 14 ? fields[14].int64Value.flatMap { $0 > 0 ? $0 : nil } : nil
         let onboardingCode = (fields.count > 9 && !fields[9].isNull) ? fields[9].int64Value : nil
-        return LoggingContextTermsState(
-            accepted: accepted,
+        let surface: Int64 = (onboardingCode == nil || onboardingCode == 0) ? 5 : 1
+        return WAAPendingTermsAcceptance(
             primaryVersion: primaryVersion,
             secondaryVersion: secondaryVersion,
-            onboardingCode: onboardingCode
+            surface: surface
         )
     }
 
-    static func buildTermsAcceptancePayload(from raw: Data) -> Data? {
-        guard let state = parseTermsState(from: raw), !state.accepted else { return nil }
-        let surface: Int64 = (state.onboardingCode == nil || state.onboardingCode == 0) ? 5 : 1
+    static func encodeTermsAcceptancePayload(
+        primaryVersion: Int64,
+        secondaryVersion: Int64?,
+        surface: Int64,
+        proof: String? = nil
+    ) -> Data? {
+        let trimmedProof = proof?.trimmingCharacters(in: .whitespacesAndNewlines)
         let entries: [(Int, JSONValue?)] = [
             (termsUserSlot, .string("users/me")),
-            (termsPrimaryVersionSlot, state.primaryVersion != 0 ? .int(state.primaryVersion) : nil),
+            (termsPrimaryVersionSlot, primaryVersion > 0 ? .int(primaryVersion) : nil),
             (termsAcceptedSlot, .int(1)),
-            (termsSecondaryVersionSlot, state.secondaryVersion.map(JSONValue.int)),
-            (termsSurfaceSlot, .int(surface))
+            (termsSecondaryVersionSlot, secondaryVersion.flatMap { $0 > 0 ? .int($0) : nil }),
+            (termsSurfaceSlot, .int(surface)),
+            (termsProofSlot, trimmedProof.flatMap { !$0.isEmpty ? .string($0) : nil })
         ]
         return try? positionalPayload(entries).encodedData()
+    }
+
+    static func buildTermsAcceptancePayload(from raw: Data, proof: String? = nil) -> Data? {
+        parsePendingTerms(from: raw)?.payloadData(proof: proof)
     }
 
     private static func positionalPayload(_ entries: [(Int, JSONValue?)]) -> JSONValue {
@@ -309,27 +341,42 @@ enum WAAProtocol {
         )
     }
 
-    static func mergeCookies(_ incoming: [HTTPCookie], into existing: [AuthCookieRecord]) -> [AuthCookieRecord] {
+    static func normalizedCookieDomainKey(_ raw: String) -> String {
+        var domain = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        while domain.hasPrefix(".") { domain.removeFirst() }
+        while domain.hasSuffix(".") { domain.removeLast() }
+        return domain
+    }
+
+    static func mergeCookies(_ incoming: [HTTPCookie], into existing: [AuthCookieRecord], now: Date = Date()) -> [AuthCookieRecord] {
         guard !incoming.isEmpty else { return existing }
         func key(for record: AuthCookieRecord) -> String {
-            let domain = record.domain.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let domain = normalizedCookieDomainKey(record.domain)
             let trimmedPath = record.path.trimmingCharacters(in: .whitespacesAndNewlines)
             let path = trimmedPath.isEmpty ? "/" : (trimmedPath.hasPrefix("/") ? trimmedPath : "/" + trimmedPath)
             return "\(domain)|\(path)|\(record.name)"
         }
         var byKey: [String: AuthCookieRecord] = [:]
         var order: [String] = []
+        var seenInOrder: Set<String> = []
         for record in existing {
             let k = key(for: record)
-            if byKey[k] == nil { order.append(k) }
-            byKey[k] = record
+            if let prev = byKey[k] {
+                let prevUsable = prev.isUsable(at: now)
+                let curUsable = record.isUsable(at: now)
+                if curUsable && (!prevUsable || (record.expiresAt ?? -.infinity) >= (prev.expiresAt ?? -.infinity)) {
+                    byKey[k] = record
+                }
+            } else {
+                if seenInOrder.insert(k).inserted { order.append(k) }
+                byKey[k] = record
+            }
         }
-        let now = Date()
         for cookie in incoming {
             let record = AuthCookieRecord(httpCookie: cookie)
             let k = key(for: record)
             if record.isUsable(at: now) {
-                if byKey[k] == nil { order.append(k) }
+                if seenInOrder.insert(k).inserted { order.append(k) }
                 byKey[k] = record
             } else {
                 byKey.removeValue(forKey: k)
@@ -715,7 +762,9 @@ final class WAANetworkClient: Sendable {
                 let batch = WAACookieBatch(url: targetURL, headers: respHeaders)
                 cookieBatches.append(batch)
                 let parsedCookies = HTTPCookie.cookies(withResponseHeaderFields: respHeaders, for: targetURL)
-                workingSession.cookies = WAAProtocol.mergeCookies(parsedCookies, into: workingSession.cookies)
+                if let update = workingSession.mergingResponseCookies(parsedCookies) {
+                    workingSession.cookies = update.merged
+                }
                 await onResponseCookies?(batch)
             }
 
@@ -769,10 +818,10 @@ final class WAANetworkClient: Sendable {
             throw classifyRPCError(endpoint: "GetLoggingContext", statusCode: http.statusCode, data: data)
         }
         let encoded = try WAAProtocol.serializeLoggingContextExtension(data)
-        let acceptBody = WAAProtocol.buildTermsAcceptancePayload(from: data)
+        let pendingTerms = WAAProtocol.parsePendingTerms(from: data)
         return WAALoggingContextResult(
             extensionHeader: encoded.base64EncodedString(),
-            acceptTermsBody: acceptBody,
+            pendingTerms: pendingTerms,
             responseHeaders: respHeaders
         )
     }
@@ -781,6 +830,7 @@ final class WAANetworkClient: Sendable {
         session: StoredSession,
         apiKey: String,
         visitID: String,
+        loggingExtensionHeader: String? = nil,
         body: Data,
         userAgent: String,
         onResponseCookies: (@Sendable (WAACookieBatch) async -> Void)? = nil
@@ -790,6 +840,7 @@ final class WAANetworkClient: Sendable {
             targetURL: WAAProtocol.acceptTermsURL,
             apiKey: apiKey,
             visitID: visitID,
+            loggingExtensionHeader: loggingExtensionHeader,
             userAgent: userAgent
         ) else {
             throw WAAError.notSignedIn
@@ -946,7 +997,12 @@ final class WAANetworkClient: Sendable {
     }
 
     private func buildRPCHeaders(
-        session: StoredSession, targetURL: URL, apiKey: String, visitID: String?, userAgent: String
+        session: StoredSession,
+        targetURL: URL,
+        apiKey: String,
+        visitID: String?,
+        loggingExtensionHeader: String? = nil,
+        userAgent: String
     ) -> [String: String]? {
         let cookies = session.effectiveCookies(for: targetURL, fallbackHost: "alkalimakersuite-pa.clients6.google.com")
         guard let sapisid = StoredSession.sapisidValues(in: cookies) else { return nil }
@@ -969,6 +1025,9 @@ final class WAANetworkClient: Sendable {
         ]
         if let visitID, !visitID.isEmpty {
             headers["x-aistudio-visit-id"] = visitID
+        }
+        if let loggingExtensionHeader, !loggingExtensionHeader.isEmpty {
+            headers["x-goog-ext-519733851-bin"] = loggingExtensionHeader
         }
         return headers
     }
